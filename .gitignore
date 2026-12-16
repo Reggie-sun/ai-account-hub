@@ -21,3 +21,4 @@ web/.vite/
 # Local runtime state if ever placed in repo
 *.sqlite
 *.db
+.omc/

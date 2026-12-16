@@ -29,6 +29,7 @@ from ..models import (
     sanitize_text,
     to_iso,
 )
+from ..claude_guard import build_guarded_launch_argv, collect_guard_status
 from ..store import HubStore
 from ..terminal import enriched_env, launch_in_terminal
 from .base import AdapterError, PlatformAdapter
@@ -263,6 +264,15 @@ class ClaudeAdapter(PlatformAdapter):
         self._burn = _BurnTracker()
         self._csrf_lock = threading.Lock()
         self._csrf_token: str | None = None
+        self._guard_cache: tuple[float, dict[str, Any]] | None = None
+
+    def _get_guard_status(self, *, live: bool = False) -> dict[str, Any]:
+        now = time.monotonic()
+        if not live and self._guard_cache is not None and (now - self._guard_cache[0]) < 15.0:
+            return dict(self._guard_cache[1])
+        status = collect_guard_status(live=live, store=self.store)
+        self._guard_cache = (now, status)
+        return status
 
     def capabilities(self) -> dict[str, bool]:
         return {
@@ -1006,6 +1016,8 @@ class ClaudeAdapter(PlatformAdapter):
         )
         last_call = max((a.last_used_at for a in accounts if a.last_used_at), default=None)
 
+        guard_status = self._get_guard_status(live=False)
+
         scheduler = {
             "platform": "claude",
             "service": cu["service"].to_dict(),
@@ -1021,13 +1033,16 @@ class ClaudeAdapter(PlatformAdapter):
                 "ccam_auto_switch": bool(ccam_cfg["auto_switch"]),
                 "ccam_recommended": picked_name,
                 "ccam_recommended_reason": picked_reason,
+                "claude_guard_enabled": bool(guard_status.get("enabled", True)),
             },
+            "guard": guard_status,
             "current_account": current_account,
             "active_accounts": active_account_names,
             "concurrency": sum(a.active_sessions for a in accounts),
             "branch_pins": cu["branch_pins"][:24],
             "notes": [
                 "CU 服务负责代理自动轮换与分支负载均衡；CCAM 负责终端账号隔离与快速切换。",
+                "启动 Claude 终端前默认经过防封号守卫：校验代理/DNS/WebRTC 并隔离非必要遥测流量。",
                 "Claude 操作完全独立，不会影响 GPT / Codex 账号池或固定出口。",
             ],
         }
@@ -1074,6 +1089,21 @@ class ClaudeAdapter(PlatformAdapter):
                 stderr=subprocess.DEVNULL,
             )
             return {"ok": True, "message": "已在浏览器打开 CU 本地面板。"}
+        if action == "run_antiban_check":
+            guard = self._get_guard_status(live=True)
+            level = "error" if guard["status"] == "fail" else ("warn" if guard["status"] == "warn" else "info")
+            self.store.record_audit("claude", f"防封号安全自检：{guard['summary']}", level=level)
+            if guard["status"] == "fail":
+                detail = "；".join(guard["critical_failures"][:3])
+                return {"ok": True, "guard": guard, "message": f"防封自检发现风险：{detail}"}
+            return {"ok": True, "guard": guard, "message": f"防封自检完成：{guard['summary']}。"}
+        if action == "launch_cu_pool":
+            if not self._probe_cu()["online"]:
+                raise AdapterError("CU 调度服务 (127.0.0.1:4317) 未运行，请先启动后再开启并发调度终端。")
+            argv = build_guarded_launch_argv(mode="cu-distribute")
+            res = launch_in_terminal(argv, title="Claude CU · 并发负载均衡终端", hold_after=False)
+            self.store.record_audit("claude", "启动 CU 并发调度终端（含防封守卫）")
+            return {"ok": True, "message": "已按 CU 并发调度模式启动终端（含防封号守卫与遥测隔离）。", **res}
         return super().platform_action(action, payload)
 
     def account_action(
@@ -1179,14 +1209,19 @@ class ClaudeAdapter(PlatformAdapter):
 
         if action == "open_terminal":
             if is_cu_only and cu_id:
-                res = launch_in_terminal(["cu", "code", "--profile", acc["name"]], title=f"Claude CU · {acc['name']}", hold_after=False)
-                return {"ok": True, "message": f"已启动 CU 会话终端 ({acc['name']})。", **res}
+                argv = build_guarded_launch_argv(mode="cu-profile", account=acc["name"])
+                res = launch_in_terminal(argv, title=f"Claude CU · {acc['name']}", hold_after=False)
+                self.store.record_audit("claude", f"打开 CU 终端会话（防封守卫）：{acc['name']}", account=acc["name"])
+                return {"ok": True, "message": f"已启动 CU 会话终端 ({acc['name']}，含防封守卫)。", **res}
             shortcut = (acc.get("meta") or {}).get("shortcut")
             prog = shutil.which(shortcut, path=enriched_env()["PATH"]) if shortcut else None
-            argv = [prog] if prog else ["ccam", "run", account_id]
+            if prog:
+                argv = build_guarded_launch_argv(mode="shortcut", account=account_id, program=prog)
+            else:
+                argv = build_guarded_launch_argv(mode="ccam", account=account_id)
             res = launch_in_terminal(argv, title=f"Claude · {account_id}", hold_after=False)
-            self.store.record_audit("claude", f"打开终端会话：{account_id}", account=account_id)
-            return {"ok": True, "message": f"已打开 {account_id} 的 Claude 终端。", **res}
+            self.store.record_audit("claude", f"打开终端会话（防封守卫）：{account_id}", account=account_id)
+            return {"ok": True, "message": f"已打开 {account_id} 的 Claude 终端（含防封号守卫）。", **res}
 
         if action == "remove":
             if not is_cu_only:
@@ -1230,8 +1265,16 @@ class ClaudeAdapter(PlatformAdapter):
                 self._update_cu_settings(cu_patch)
             if "ccam_auto_switch" in payload:
                 self._write_ccam_config_key("auto_switch", bool(payload["ccam_auto_switch"]))
-            self.store.record_audit("claude", "更新 Claude 调度参数", detail=json.dumps({**cu_patch, **({"ccam_auto_switch": payload["ccam_auto_switch"]} if "ccam_auto_switch" in payload else {})}))
-            return {"ok": True, "message": "已保存 Claude 调度设置。"}
+            if "claude_guard_enabled" in payload:
+                self.store.update_settings({"claude_guard_enabled": bool(payload["claude_guard_enabled"])})
+                self._guard_cache = None
+            audit_payload = {
+                **cu_patch,
+                **({"ccam_auto_switch": payload["ccam_auto_switch"]} if "ccam_auto_switch" in payload else {}),
+                **({"claude_guard_enabled": payload["claude_guard_enabled"]} if "claude_guard_enabled" in payload else {}),
+            }
+            self.store.record_audit("claude", "更新 Claude 调度参数", detail=json.dumps(audit_payload))
+            return {"ok": True, "message": "已保存 Claude 调度与防封守卫设置。"}
 
         return super().scheduler_action(action, payload)
 

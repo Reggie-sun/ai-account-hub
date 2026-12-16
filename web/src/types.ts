@@ -85,6 +85,24 @@ export interface BranchPin {
   is_subagent?: boolean;
 }
 
+export interface ClaudeGuardItem {
+  key: string;
+  status: 'ok' | 'warn' | 'fail' | 'info';
+  detail: string;
+}
+
+export interface ClaudeGuardStatus {
+  enabled: boolean;
+  status: 'ok' | 'warn' | 'fail';
+  summary: string;
+  source: string;
+  checked_at: string;
+  critical_failures: string[];
+  advisory_warnings: string[];
+  telemetry_isolation: boolean;
+  items: ClaudeGuardItem[];
+}
+
 export interface SchedulerState {
   platform: PlatformId;
   service: ServiceState | null;
@@ -94,6 +112,7 @@ export interface SchedulerState {
   secondary_strategy?: string;
   secondary_strategies?: StrategyOption[];
   settings: Record<string, unknown>;
+  guard?: ClaudeGuardStatus;
   current_account: string | null;
   active_accounts: string[];
   concurrency: number;
@@ -216,6 +235,7 @@ export interface HubSettings {
   refresh_interval_sec: number;
   gpt_dispatch_mode: 'gu' | 'gud' | 'pinned';
   gpt_pinned_slot: number | null;
+  claude_guard_enabled?: boolean;
 }
 
 export interface AutostartStatus {

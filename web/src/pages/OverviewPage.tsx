@@ -285,6 +285,21 @@ export function OverviewPage({
                     </span>
                   )}
                   <span>策略：{strategyLabel('claude')}</span>
+                  {claude?.scheduler.guard && (
+                    <span
+                      className="inline-flex items-center gap-1 text-[12px]"
+                      style={{
+                        color:
+                          claude.scheduler.guard.status === 'fail'
+                            ? 'var(--status-err)'
+                            : claude.scheduler.guard.status === 'warn'
+                              ? 'var(--status-warn)'
+                              : 'var(--status-ok)',
+                      }}
+                    >
+                      防封：{claude.scheduler.guard.summary}
+                    </span>
+                  )}
                 </div>
               </div>
             </div>

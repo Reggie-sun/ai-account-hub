@@ -113,6 +113,18 @@ export function SchedulerPage({
                   status={claudeSvc?.running ? 'running' : 'stopped'}
                   label={claudeSvc?.running ? 'CU 服务运行中' : 'CU 服务已停止'}
                 />
+                {claudeSched.guard && (
+                  <StatusBadge
+                    status={
+                      claudeSched.guard.status === 'fail'
+                        ? 'exhausted'
+                        : claudeSched.guard.status === 'warn'
+                          ? 'warning'
+                          : 'available'
+                    }
+                    label={claudeSched.guard.enabled ? claudeSched.guard.summary : '防封拦截已关闭'}
+                  />
+                )}
               </div>
               <div className="mt-1 flex flex-wrap items-center gap-x-4 gap-y-1 font-mono-data text-[12px]" style={{ color: 'var(--text-muted)' }}>
                 <span>端点 {claudeSvc?.endpoint || 'http://127.0.0.1:4317'}</span>
@@ -260,7 +272,75 @@ export function SchedulerPage({
               <p className="text-[12px]" style={{ color: 'var(--text-muted)' }}>
                 {(claudeSched.secondary_strategies || []).find((s) => s.id === claudeSched.secondary_strategy)?.description}
               </p>
+
+              <div className="flex flex-wrap items-center gap-2 pt-1">
+                <button
+                  type="button"
+                  disabled={!claudeSvc?.running || busyKey === 'platform:claude:launch_cu_pool'}
+                  onClick={() => onPlatformAction('claude', 'launch_cu_pool')}
+                  className="hub-btn-secondary h-8 text-[12.5px]"
+                  title="以 CU 并发负载均衡模式启动 Claude 终端（自动隔离非必要遥测并过防封守卫）"
+                >
+                  <Terminal size={13} aria-hidden="true" />
+                  启动 CU 并发调度终端
+                </button>
+                <button
+                  type="button"
+                  disabled={busyKey === 'platform:claude:run_antiban_check'}
+                  onClick={() => onPlatformAction('claude', 'run_antiban_check')}
+                  className="hub-btn-ghost h-8 text-[12.5px]"
+                >
+                  <ShieldCheck size={13} aria-hidden="true" />
+                  {busyKey === 'platform:claude:run_antiban_check' ? '检测中…' : '防封自检'}
+                </button>
+              </div>
             </div>
+
+            {/* Claude Anti-Ban Guard */}
+            {claudeSched.guard && (
+              <div className="space-y-2.5 border-t pt-4" style={{ borderColor: 'var(--border-subtle)' }}>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1.5 text-[13px] font-semibold" style={{ color: 'var(--text-primary)' }}>
+                    <ShieldCheck size={14} aria-hidden="true" />
+                    防封号守卫与环境隔离
+                  </span>
+                  <SwitchControl
+                    label="启动 Claude 终端前启用防封号前置检查"
+                    checked={Boolean(claudeSched.guard.enabled)}
+                    loading={busyKey === 'scheduler:claude'}
+                    onChange={(next) => onSchedulerAction('claude', 'update_settings', { claude_guard_enabled: next })}
+                  />
+                </div>
+                <p className="text-[12px]" style={{ color: 'var(--text-muted)' }}>
+                  启动任何账号或 CU 并发终端前自动校验代理/DNS/WebRTC，清空干扰环境变量并注入遥测屏蔽。
+                </p>
+                <div className="grid grid-cols-2 gap-1.5">
+                  {claudeSched.guard.items.slice(0, 8).map((item) => (
+                    <div
+                      key={item.key}
+                      className="flex items-center justify-between gap-2 rounded-[6px] border px-2 py-1 text-[11.5px]"
+                      style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-subtle)' }}
+                      title={item.detail}
+                    >
+                      <span className="truncate" style={{ color: 'var(--text-secondary)' }}>{item.key}</span>
+                      <span
+                        className="shrink-0 font-mono-data font-medium"
+                        style={{
+                          color:
+                            item.status === 'fail'
+                              ? 'var(--status-err)'
+                              : item.status === 'warn'
+                                ? 'var(--status-warn)'
+                                : 'var(--status-ok)',
+                        }}
+                      >
+                        {item.status === 'ok' ? '正常' : item.status === 'warn' ? '提醒' : item.status === 'fail' ? '异常' : '信息'}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
           </div>
 
           {/* Right: Participating Accounts */}

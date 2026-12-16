@@ -23,6 +23,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "refresh_interval_sec": 30,
     "gpt_dispatch_mode": "gu",  # "gu" | "gud" | "pinned"
     "gpt_pinned_slot": None,
+    "claude_guard_enabled": True,
 }
 
 VALID_THEMES = {"dark", "light", "system"}
@@ -92,7 +93,7 @@ class HubStore:
                 if value not in VALID_DENSITIES:
                     raise ValueError("无效的密度模式")
                 cleaned[key] = value
-            elif key in ("mask_emails", "close_to_tray", "start_minimized"):
+            elif key in ("mask_emails", "close_to_tray", "start_minimized", "claude_guard_enabled"):
                 cleaned[key] = bool(value)
             elif key == "refresh_interval_sec":
                 iv = int(value)

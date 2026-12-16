@@ -203,8 +203,51 @@ export function AccountsPage({
               <span>
                 推荐下个：<strong className="font-medium" style={{ color: 'var(--status-ok)' }}>{platform.summary.recommended_account || '暂无'}</strong>
               </span>
+              {platform.scheduler.guard && (
+                <span
+                  className="inline-flex items-center gap-1 rounded-[5px] border px-2 py-0.5 text-[11.5px]"
+                  style={{
+                    borderColor: 'var(--border-subtle)',
+                    color:
+                      platform.scheduler.guard.status === 'fail'
+                        ? 'var(--status-err)'
+                        : platform.scheduler.guard.status === 'warn'
+                          ? 'var(--status-warn)'
+                          : 'var(--status-ok)',
+                  }}
+                  title={platform.scheduler.guard.summary}
+                >
+                  <ShieldCheck size={12} aria-hidden="true" />
+                  {platform.scheduler.guard.enabled
+                    ? platform.scheduler.guard.status === 'fail'
+                      ? '防封拦截中'
+                      : platform.scheduler.guard.status === 'warn'
+                        ? '防封已开启 · 环境提醒'
+                        : '防封已守护'
+                    : '防封前置已关闭'}
+                </span>
+              )}
             </div>
-            <div className="flex items-center gap-1.5">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                disabled={busyKey === 'platform:claude:run_antiban_check'}
+                onClick={() => onPlatformAction('run_antiban_check')}
+                className="hub-btn-ghost h-7 px-2 text-[12px]"
+              >
+                <ShieldCheck size={12.5} aria-hidden="true" />
+                {busyKey === 'platform:claude:run_antiban_check' ? '检测中…' : '防封自检'}
+              </button>
+              <button
+                type="button"
+                disabled={busyKey === 'platform:claude:launch_cu_pool'}
+                onClick={() => onPlatformAction('launch_cu_pool')}
+                className="hub-btn-ghost h-7 px-2 text-[12px]"
+                title="按 CU 并发调度自动轮换池启动 Claude 终端（含防封守卫）"
+              >
+                <Terminal size={12.5} aria-hidden="true" />
+                CU 并发终端
+              </button>
               <button
                 type="button"
                 disabled={busyKey === 'network:probe'}
