@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+# Browser shim used ONLY while `agy login` runs inside an isolated profile.
+# Opens the Google sign-in page in a brand-new, cookie-free Chrome profile so the
+# default browser's signed-in Google account can never be picked by mistake.
+# AGY_LOGIN_HINT (optional) pre-fills the expected account email.
+set -u
+url="${1:-}"
+[[ "$url" == https://* ]] || exit 1
+umask 077
+
+if [ -n "${AGY_LOGIN_HINT:-}" ] && [[ "$url" == https://accounts.google.com/* ]] && [[ "$url" != *login_hint=* ]]; then
+  hint="$(/usr/bin/python3 -c 'import sys,urllib.parse;print(urllib.parse.quote(sys.argv[1]))' "$AGY_LOGIN_HINT")"
+  url="${url}&login_hint=${hint}"
+fi
+
+# agy-profile.sh points HOME / XDG_* / D-Bus at the isolated seat directory. A browser
+# started with those cannot find the Wayland socket and exits immediately, so give the
+# browser (and only the browser) the real desktop session back.
+uid="$(id -u)"
+real_home="$(getent passwd "$uid" | cut -d: -f6)"
+desktop_env=(env
+  -u XDG_CONFIG_HOME -u XDG_DATA_HOME -u XDG_CACHE_HOME -u XDG_STATE_HOME
+  "HOME=$real_home"
+  "XDG_RUNTIME_DIR=/run/user/$uid"
+  "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$uid/bus")
+log="$real_home/.cache/ai-account-hub-login-browser.log"
+mkdir -p "$real_home/.cache"
+
+chrome="$(PATH=/usr/local/bin:/usr/bin:/bin command -v google-chrome || true)"
+if [ -z "$chrome" ]; then
+  chrome="$(PATH=/usr/local/bin:/usr/bin:/bin command -v chromium || true)"
+fi
+if [ -n "$chrome" ]; then
+  profile_dir="$(mktemp -d "${TMPDIR:-/tmp}/agy-login-chrome.XXXXXX")" || exit 1
+  # setsid: closing the login terminal must not kill the window mid sign-in.
+  # The throwaway profile is deleted once the window is closed.
+  setsid /bin/bash -c 'dir="$1"; shift; "$@"; rm -rf -- "$dir"' _ "$profile_dir" \
+    "${desktop_env[@]}" "$chrome" --user-data-dir="$profile_dir" --no-first-run \
+    --no-default-browser-check --incognito --new-window "$url" >"$log" 2>&1 </dev/null &
+  exit 0
+fi
+
+# Fallback: private window in Firefox. Never use the default browser: it may already be
+# signed in to the personal account. agy prints the URL for manual use instead.
+if ff="$(PATH=/usr/local/bin:/usr/bin:/bin command -v firefox || true)" && [ -n "$ff" ]; then
+  setsid "${desktop_env[@]}" "$ff" --private-window "$url" >"$log" 2>&1 </dev/null &
+  exit 0
+fi
+echo "未找到 Chrome / Firefox，请手动在无痕窗口打开上面的链接。" >&2
+exit 1

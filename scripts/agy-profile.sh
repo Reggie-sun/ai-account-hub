@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [ $# -lt 1 ]; then
+  echo "Usage: agy-profile.sh <home_dir|default> [agy args...]" >&2
+  exit 2
+fi
+
+REAL_HOME="${HOME}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+mode="$1"
+shift
+bin="${AGY_BIN:-$REAL_HOME/.local/bin/agy}"
+if [ ! -x "$bin" ]; then
+  bin="$(command -v agy || true)"
+fi
+if [ -z "$bin" ]; then
+  echo "未找到 agy CLI，请先安装或设置 AGY_BIN。" >&2
+  exit 127
+fi
+
+# Always clear gateway overrides so local Google OAuth sign-in is used cleanly.
+unset AGY_LLM_GATEWAY_URL AGY_LLM_GATEWAY_API_KEY AGY_LLM_GATEWAY_HEADERS
+unset AGY_LLM_GATEWAY_MODELS AGY_LLM_GATEWAY_WIRE_PROTOCOL AGY_LLM_GATEWAY_CA_CERT
+unset GEMINI_API_KEY GOOGLE_API_KEY GOOGLE_APPLICATION_CREDENTIALS
+
+# Ensure loopback proxy is present even when launched from systemd GUI session.
+export HTTP_PROXY="${HTTP_PROXY:-http://127.0.0.1:17897}"
+export HTTPS_PROXY="${HTTPS_PROXY:-http://127.0.0.1:17897}"
+export http_proxy="${http_proxy:-$HTTP_PROXY}"
+export https_proxy="${https_proxy:-$HTTPS_PROXY}"
+export NO_PROXY="${NO_PROXY:-localhost,127.0.0.1,::1}"
+export no_proxy="${no_proxy:-$NO_PROXY}"
+
+if [ "$mode" = "default" ]; then
+  exec "$bin" "$@"
+fi
+
+home_dir="$mode"
+mkdir -p -m 700 "$home_dir" "$home_dir/run" "$home_dir/.config" "$home_dir/.local/share" "$home_dir/.cache" "$home_dir/.local/state"
+export HOME="$home_dir"
+export XDG_CONFIG_HOME="$home_dir/.config"
+export XDG_DATA_HOME="$home_dir/.local/share"
+export XDG_CACHE_HOME="$home_dir/.cache"
+export XDG_STATE_HOME="$home_dir/.local/state"
+export XDG_RUNTIME_DIR="$home_dir/run"
+
+# Sign-in only: force a clean, cookie-free browser window so the right Google
+# account is chosen (never silently reuse the personal account already logged in).
+if [ "${1:-}" = "login" ]; then
+  export PATH="$SCRIPT_DIR/agy-login-browser:$PATH"
+fi
+
+exec /usr/bin/dbus-run-session -- "$bin" "$@"

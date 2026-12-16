@@ -1,0 +1,23 @@
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+env/
+.env
+.env.*
+*.log
+*.tmp
+.DS_Store
+
+# Frontend build artifacts & dependencies
+web/node_modules/
+web/dist/
+web/tsconfig.tsbuildinfo
+web/.vite/
+
+# Local runtime state if ever placed in repo
+*.sqlite
+*.db

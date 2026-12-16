@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <rect width="256" height="256" rx="56" fill="#12151C"/>
+  <rect x="8" y="8" width="240" height="240" rx="48" fill="none" stroke="#2A3142" stroke-width="4"/>
+  <!-- Three orbital/platform nodes converging to central control core -->
+  <line x1="128" y1="128" x2="72" y2="82" stroke="#D97757" stroke-width="10" stroke-linecap="round"/>
+  <line x1="128" y1="128" x2="184" y2="82" stroke="#10A37F" stroke-width="10" stroke-linecap="round"/>
+  <line x1="128" y1="128" x2="128" y2="190" stroke="#5B8DEF" stroke-width="10" stroke-linecap="round"/>
+  <!-- Outer platform rings -->
+  <circle cx="72" cy="82" r="22" fill="#181C26" stroke="#D97757" stroke-width="8"/>
+  <circle cx="184" cy="82" r="22" fill="#181C26" stroke="#10A37F" stroke-width="8"/>
+  <circle cx="128" cy="190" r="22" fill="#181C26" stroke="#5B8DEF" stroke-width="8"/>
+  <!-- Central unified control hub -->
+  <circle cx="128" cy="128" r="28" fill="#F2F4F8"/>
+  <circle cx="128" cy="128" r="11" fill="#12151C"/>
+</svg>
