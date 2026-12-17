@@ -64,7 +64,10 @@ class TestClaudeGuard(unittest.TestCase):
                 "CCAM_RELAY": "1",
                 "LANG": "zh_CN.UTF-8",
             }
-            env_ccam = build_claude_env(mode="ccam", base_env=base, account="demo")
+            fake_shim = Path(tmp) / "libclaude_no_ipv6.so"
+            fake_shim.write_bytes(b"shim")
+            with patch("hub.claude_guard.ensure_no_ipv6_lib", return_value=fake_shim):
+                env_ccam = build_claude_env(mode="ccam", base_env=base, account="demo")
             self.assertNotIn("ANTHROPIC_API_KEY", env_ccam)
             self.assertNotIn("ANTHROPIC_BASE_URL", env_ccam)
             self.assertNotIn("CLAUDE_CODE_OAUTH_TOKEN", env_ccam)
@@ -73,11 +76,17 @@ class TestClaudeGuard(unittest.TestCase):
             self.assertEqual(env_ccam["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"], "1")
             self.assertEqual(env_ccam["DISABLE_AUTOUPDATER"], "1")
             self.assertEqual(env_ccam["LANG"], "en_US.UTF-8")
+            self.assertIn("--dns-result-order=ipv4first", env_ccam["NODE_OPTIONS"])
+            self.assertEqual(env_ccam["LD_PRELOAD"], str(fake_shim))
 
-            with patch("hub.claude_guard._resolve_ccam_config_dir", return_value=cfg_dir):
+            with (
+                patch("hub.claude_guard._resolve_ccam_config_dir", return_value=cfg_dir),
+                patch("hub.claude_guard.ensure_no_ipv6_lib", return_value=fake_shim),
+            ):
                 env_cu = build_claude_env(mode="cu-distribute", base_env=base, account="demo")
             self.assertEqual(env_cu["CLAUDE_CONFIG_DIR"], str(cfg_dir))
             self.assertEqual(env_cu["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"], "1")
+            self.assertEqual(env_cu["LD_PRELOAD"], str(fake_shim))
 
     def test_collect_guard_status_classifies_critical_vs_advisory(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -93,13 +102,29 @@ class TestClaudeGuard(unittest.TestCase):
                         "DNS=ok:走隧道",
                         "WebRTC=ok:仅暴露代理IP",
                         "地区=fail:zh_CN.UTF-8(期望en_US)",
+                        "IPv6=fail:未关闭",
                     ]
                 ),
                 encoding="utf-8",
             )
+            fake_shim = Path(tmp) / "libclaude_no_ipv6.so"
+            fake_shim.write_bytes(b"shim")
             with (
                 patch("hub.claude_guard.SWITCHER_LAST_CHECK", last_file),
                 patch("hub.claude_guard.SWITCHER_SCRIPT", Path(tmp) / "missing.sh"),
+                patch("hub.claude_guard.ensure_no_ipv6_lib", return_value=fake_shim),
+            ):
+                ok_res = collect_guard_status(live=False, store=store, claude_egress={"ip": "203.0.113.10"})
+                self.assertEqual(ok_res["status"], "ok")
+                self.assertEqual(ok_res["critical_failures"], [])
+                by_key = {it["key"]: it for it in ok_res["items"]}
+                self.assertEqual(by_key["地区"]["status"], "ok")
+                self.assertEqual(by_key["IPv6"]["status"], "ok")
+
+            with (
+                patch("hub.claude_guard.SWITCHER_LAST_CHECK", last_file),
+                patch("hub.claude_guard.SWITCHER_SCRIPT", Path(tmp) / "missing.sh"),
+                patch("hub.claude_guard.ensure_no_ipv6_lib", return_value=None),
             ):
                 warn_res = collect_guard_status(live=False, store=store, claude_egress={"ip": "203.0.113.10"})
                 self.assertEqual(warn_res["status"], "warn")

@@ -6,12 +6,18 @@ BIN_DIR="$HOME/.local/bin"
 APP_DIR="$HOME/.local/share/applications"
 ICON_BASE="$HOME/.local/share/icons/hicolor"
 
-mkdir -p "$BIN_DIR" "$APP_DIR" \
+mkdir -p "$BIN_DIR" "$APP_DIR" "$HOME/.local/share/ai-account-hub" \
   "$ICON_BASE/48x48/apps" \
   "$ICON_BASE/64x64/apps" \
   "$ICON_BASE/128x128/apps" \
   "$ICON_BASE/256x256/apps" \
   "$ICON_BASE/scalable/apps"
+
+# Build Claude-only IPv6 isolation preload shim if gcc is present
+if [ -f "$PROJECT_DIR/scripts/claude_no_ipv6.c" ] && command -v gcc >/dev/null 2>&1; then
+  gcc -shared -fPIC -O2 "$PROJECT_DIR/scripts/claude_no_ipv6.c" -o "$HOME/.local/share/ai-account-hub/libclaude_no_ipv6.so" -ldl
+  chmod 0755 "$HOME/.local/share/ai-account-hub/libclaude_no_ipv6.so"
+fi
 
 # Build frontend if missing and npm is available
 if [ ! -f "$PROJECT_DIR/web/dist/index.html" ] && command -v npm >/dev/null 2>&1; then

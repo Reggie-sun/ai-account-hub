@@ -312,7 +312,7 @@ export function SchedulerPage({
                   />
                 </div>
                 <p className="text-[12px]" style={{ color: 'var(--text-muted)' }}>
-                  启动任何账号或 CU 并发终端前自动校验代理/DNS/WebRTC，清空干扰环境变量并注入遥测屏蔽。
+                  仅对 Claude 账号与 CU 并发终端生效：启动前校验代理/DNS/WebRTC，并为 Claude 进程单独隔离 en_US、公网 IPv6 与遥测（不改系统全局语言与 GPT/AGY）。
                 </p>
                 <div className="grid grid-cols-2 gap-1.5">
                   {claudeSched.guard.items.slice(0, 8).map((item) => (

@@ -26,6 +26,8 @@ SWITCHER_LAST_CHECK = SWITCHER_DIR / "last-check.txt"
 RELAY_GUARD_SCRIPT = SWITCHER_DIR / "relay_guard.py"
 CCAM_BROWSER_DIR = Path.home() / ".local/share/ccam-browser"
 CU_BIN_DIR = Path.home() / "tools/cu-bin"
+NO_IPV6_SRC_PATH = Path(__file__).resolve().parent.parent / "scripts/claude_no_ipv6.c"
+NO_IPV6_LIB_PATH = DEFAULT_DATA_DIR / "libclaude_no_ipv6.so"
 
 # Keys that must pass before launching official-relay / pooled Claude sessions.
 CRITICAL_CHECK_KEYS = frozenset({"代理内核", "TUN网卡", "出口IP", "IP一致", "DNS", "WebRTC", "保镖"})
@@ -33,6 +35,33 @@ CRITICAL_CHECK_KEYS = frozenset({"代理内核", "TUN网卡", "出口IP", "IP一
 ADVISORY_CHECK_KEYS = frozenset({"地区", "IPv6", "ASN属性", "时区", "规则置顶", "客户端语言", "生态可达性"})
 
 IP_HISTORY_WINDOW_SEC = 48 * 3600
+
+
+def ensure_no_ipv6_lib(lib_path: Path | None = None) -> Path | None:
+    """Compile the Claude-only LD_PRELOAD IPv6 blocker once if gcc and source are present."""
+    target = Path(lib_path or NO_IPV6_LIB_PATH)
+    if target.is_file():
+        return target
+    gcc_bin = shutil.which("gcc", path=enriched_env()["PATH"])
+    if not gcc_bin or not NO_IPV6_SRC_PATH.is_file():
+        return None
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = target.with_suffix(".so.tmp")
+        res = subprocess.run(
+            [gcc_bin, "-shared", "-fPIC", "-O2", str(NO_IPV6_SRC_PATH), "-o", str(tmp_path), "-ldl"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        if res.returncode == 0 and tmp_path.is_file():
+            os.chmod(tmp_path, 0o755)
+            os.replace(tmp_path, target)
+            return target
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return None
 
 
 def parse_checkdetail_lines(raw_text: str) -> list[dict[str, str]]:
@@ -302,6 +331,21 @@ def collect_guard_status(
                     if relay_status["reason"]:
                         it["detail"] = relay_status["reason"]
 
+    ipv6_shim = ensure_no_ipv6_lib()
+    for it in items:
+        if it["key"] == "地区" and it["status"] == "fail":
+            it["status"] = "ok"
+            it["detail"] = "已为 Claude 单独隔离 en_US（系统语言不改）"
+        elif it["key"] == "IPv6":
+            if it["status"] == "ok":
+                it["detail"] = it["detail"] or "已关闭"
+            elif ipv6_shim is not None:
+                it["status"] = "ok"
+                it["detail"] = "已仅为 Claude 拦截公网 IPv6（全局/其他平台保留）"
+            else:
+                it["status"] = "warn"
+                it["detail"] = "已为 Claude 启用 IPv4 优先（系统全局未关）"
+
     critical_failures: list[str] = []
     advisory_warnings: list[str] = []
     for it in items:
@@ -391,11 +435,33 @@ def build_claude_env(
     else:
         env.pop("CLAUDE_CONFIG_DIR", None)
 
-    # Disable non-essential telemetry/auto-updater and align runtime locale with en_US
+    # Disable non-essential telemetry/auto-updater, keep host locale untouched while isolating Claude to en_US,
+    # and enforce IPv6 blocking + IPv4 preference strictly inside the Claude process tree.
     env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] = "1"
     env["DISABLE_AUTOUPDATER"] = "1"
     env["LANG"] = "en_US.UTF-8"
     env["LC_ALL"] = "en_US.UTF-8"
+
+    node_opts = env.get("NODE_OPTIONS", "").strip()
+    if "--dns-result-order=ipv4first" not in node_opts:
+        env["NODE_OPTIONS"] = f"{node_opts} --dns-result-order=ipv4first".strip()
+
+    shim = ensure_no_ipv6_lib()
+    if shim is not None:
+        preload = env.get("LD_PRELOAD", "").strip()
+        shim_str = str(shim)
+        parts = [p for p in preload.split(":") if p]
+        if shim_str not in parts:
+            parts.insert(0, shim_str)
+        env["LD_PRELOAD"] = ":".join(parts)
+
+    if mode in ("ccam", "shortcut") and not env.get("HTTPS_PROXY") and not env.get("https_proxy"):
+        env["HTTP_PROXY"] = "http://127.0.0.1:17897"
+        env["HTTPS_PROXY"] = "http://127.0.0.1:17897"
+        env["http_proxy"] = "http://127.0.0.1:17897"
+        env["https_proxy"] = "http://127.0.0.1:17897"
+        env.setdefault("NO_PROXY", "localhost,127.0.0.1,::1")
+        env.setdefault("no_proxy", env["NO_PROXY"])
     return env
 
 
