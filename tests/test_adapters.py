@@ -253,6 +253,67 @@ class TestAdapters(unittest.TestCase):
         self.assertEqual(by_id["company2"]["status"], "available")
         self.assertEqual(by_id["work"]["status"], "expired")
 
+    def test_claude_adapter_auto_bypasses_cache_periodically_and_after_reset(self) -> None:
+        from datetime import datetime, timezone
+        import time as _time
+
+        base_now = round(_time.time())
+        reset_ts = float(base_now + 50)
+        reset_iso = datetime.fromtimestamp(reset_ts, tz=timezone.utc).isoformat()
+
+        adapter = ClaudeAdapter(self.store)
+        adapter._last_live_usage_ts = float(base_now)
+
+        fake_list = [{"slot": 1, "name": "company2", "email": "u@example.com", "default": True, "plan": "Claude Pro"}]
+        fake_usage = [
+            {
+                "name": "company2",
+                "slot": 1,
+                "status": "ok",
+                "source": "cache",
+                "limits": {
+                    "five_hour": {"percent": 100.0, "resets_at": reset_iso, "known": True},
+                    "weekly": {"percent": 54.0, "resets_at": "2099-01-02T00:00:00Z", "known": True},
+                },
+            }
+        ]
+        seen_args: list[list[str]] = []
+
+        def fake_ccam_json(args: list[str], timeout: int = 25):
+            seen_args.append(list(args))
+            return fake_list if args[0] == "list" else fake_usage
+
+        fake_cu = {
+            "online": False,
+            "service": ServiceState(id="claude-unlimited", name="CU", platform="claude", managed_by_hub=True, installed=True, running=False),
+            "status": {},
+            "profiles": [],
+            "settings": {},
+            "branch_pins": [],
+        }
+        with (
+            patch.object(adapter, "_probe_cu", return_value=fake_cu),
+            patch.object(adapter, "_ccam_json", side_effect=fake_ccam_json),
+            patch.object(adapter, "_run_ccam", return_value=subprocess.CompletedProcess(["ccam"], 0, '{"name":"company2"}', "")),
+            patch.object(adapter, "_read_ccam_config", return_value={"default": "company2", "auto_strategy": "headroom", "auto_switch": True}),
+            patch.object(adapter, "_ccam_running_sessions", return_value=0),
+            patch.object(adapter, "_read_statusline", return_value=None),
+        ):
+            with patch("hub.adapters.claude.time.time", return_value=float(base_now + 10)):
+                adapter.get_snapshot(force_refresh=False)
+                self.assertIn(["usage", "--json"], seen_args)
+                self.assertEqual(adapter._next_reset_ts, reset_ts)
+
+            seen_args.clear()
+            with patch("hub.adapters.claude.time.time", return_value=float(base_now + 60)):
+                adapter.get_snapshot(force_refresh=False)
+                self.assertIn(["usage", "--json", "--no-cache"], seen_args)
+
+            seen_args.clear()
+            with patch("hub.adapters.claude.time.time", return_value=float(base_now + 200)):
+                adapter.get_snapshot(force_refresh=False)
+                self.assertIn(["usage", "--json", "--no-cache"], seen_args)
+
     def test_gpt_adapter_snapshot_and_strategy(self) -> None:
         adapter = GptAdapter(self.store)
         fake_bridge = {

@@ -52,4 +52,21 @@ if [ "${1:-}" = "login" ]; then
   export PATH="$SCRIPT_DIR/agy-login-browser:$PATH"
 fi
 
-exec /usr/bin/dbus-run-session -- "$bin" "$@"
+dbus_pid=""
+cleanup_dbus() {
+  if [ -n "$dbus_pid" ]; then
+    kill "$dbus_pid" 2>/dev/null || true
+  fi
+}
+trap cleanup_dbus EXIT INT TERM
+
+if command -v dbus-daemon >/dev/null 2>&1; then
+  exec 3< <(/usr/bin/dbus-daemon --session --nopidfile --nofork --print-address=1)
+  dbus_pid=$!
+  if IFS= read -r -t 2 addr <&3 && [ -n "$addr" ]; then
+    export DBUS_SESSION_BUS_ADDRESS="$addr"
+  fi
+  exec 3<&-
+fi
+
+"$bin" "$@"

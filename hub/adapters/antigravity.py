@@ -18,6 +18,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import subprocess
 import threading
 import time
@@ -168,6 +169,7 @@ class AntigravityAdapter(PlatformAdapter):
         self.store = store
         self._registry_path = self.store.data_dir / "antigravity_profiles.json"
         self._lock = threading.Lock()
+        self._snap_lock = threading.Lock()
         self._cache: dict[str, dict[str, Any]] = {}
 
     def capabilities(self) -> dict[str, bool]:
@@ -234,6 +236,27 @@ class AntigravityAdapter(PlatformAdapter):
         raise AdapterError(f"未找到 Antigravity 账号：{account_id}")
 
     # --- CLI Runner (Read-Only Probing) ---
+    @staticmethod
+    def _run_isolated_cmd(cmd: list[str], *, timeout: int, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+            start_new_session=True,
+        )
+        try:
+            stdout, stderr = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                proc.kill()
+            proc.wait()
+            raise
+        return subprocess.CompletedProcess(cmd, proc.returncode, stdout or "", stderr or "")
+
     def _runner_cmd(self, prof: dict[str, Any], *agy_args: str) -> list[str]:
         mode = "default" if prof.get("mode") == "default" else str(prof.get("home_dir") or "")
         return [str(PROFILE_RUNNER), mode, *agy_args]
@@ -308,14 +331,7 @@ class AntigravityAdapter(PlatformAdapter):
 
         env = enriched_env()
         try:
-            st = subprocess.run(
-                self._runner_cmd(prof, "login", "--status"),
-                capture_output=True,
-                text=True,
-                timeout=18,
-                env=env,
-                check=False,
-            )
+            st = self._run_isolated_cmd(self._runner_cmd(prof, "login", "--status"), timeout=18, env=env)
         except Exception as exc:
             if cached and cached.get("signed_in"):
                 return cached
@@ -357,14 +373,7 @@ class AntigravityAdapter(PlatformAdapter):
         models_desc = None
         usage_err = None
         try:
-            uproc = subprocess.run(
-                self._runner_cmd(prof, "usage", "--json"),
-                capture_output=True,
-                text=True,
-                timeout=22,
-                env=env,
-                check=False,
-            )
+            uproc = self._run_isolated_cmd(self._runner_cmd(prof, "usage", "--json"), timeout=22, env=env)
             if uproc.returncode == 0:
                 parsed = parse_agy_usage_json(uproc.stdout)
                 if parsed["ok"]:
@@ -420,22 +429,23 @@ class AntigravityAdapter(PlatformAdapter):
 
         probed_map: dict[str, dict[str, Any]] = {}
         if profiles:
-            with ThreadPoolExecutor(max_workers=min(len(profiles), 3)) as pool:
-                futs = {str(p["id"]): pool.submit(self._probe_profile, p, force=force_refresh) for p in profiles}
-                for pid, fut in futs.items():
-                    try:
-                        probed_map[pid] = fut.result(timeout=40)
-                    except Exception as exc:
-                        probed_map[pid] = {
-                            "checked_at": datetime.now(timezone.utc).isoformat(),
-                            "signed_in": False,
-                            "signed_in_email": None,
-                            "five_hour": None,
-                            "weekly": None,
-                            "scoped": [],
-                            "models_desc": None,
-                            "error": sanitize_text(str(exc), 160),
-                        }
+            with self._snap_lock:
+                with ThreadPoolExecutor(max_workers=min(len(profiles), 3)) as pool:
+                    futs = {str(p["id"]): pool.submit(self._probe_profile, p, force=force_refresh) for p in profiles}
+                    for pid, fut in futs.items():
+                        try:
+                            probed_map[pid] = fut.result(timeout=40)
+                        except Exception as exc:
+                            probed_map[pid] = {
+                                "checked_at": datetime.now(timezone.utc).isoformat(),
+                                "signed_in": False,
+                                "signed_in_email": None,
+                                "five_hour": None,
+                                "weekly": None,
+                                "scoped": [],
+                                "models_desc": None,
+                                "error": sanitize_text(str(exc), 160),
+                            }
 
         accounts: list[dict[str, Any]] = []
         alerts: list[dict[str, Any]] = []

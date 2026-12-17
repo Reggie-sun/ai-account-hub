@@ -54,6 +54,7 @@ class HubController:
         self._on_snapshot = on_snapshot
         self._on_settings_changed = on_settings_changed
         self._lock = threading.Lock()
+        self._refresh_lock = threading.Lock()
         self._snapshot: dict[str, Any] | None = None
         self._refreshing = False
         self._listeners: list[queue.Queue[bytes]] = []
@@ -205,9 +206,10 @@ class HubController:
         return snap
 
     def refresh(self, *, force_refresh: bool = False) -> dict[str, Any]:
-        snap = self.build_snapshot(force_refresh=force_refresh)
-        with self._lock:
-            self._snapshot = snap
+        with self._refresh_lock:
+            snap = self.build_snapshot(force_refresh=force_refresh)
+            with self._lock:
+                self._snapshot = snap
         self._broadcast(snap)
         if self._on_snapshot:
             try:

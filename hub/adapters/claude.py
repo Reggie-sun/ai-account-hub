@@ -265,6 +265,8 @@ class ClaudeAdapter(PlatformAdapter):
         self._csrf_lock = threading.Lock()
         self._csrf_token: str | None = None
         self._guard_cache: tuple[float, dict[str, Any]] | None = None
+        self._last_live_usage_ts: float = 0.0
+        self._next_reset_ts: float | None = None
 
     def _get_guard_status(self, *, live: bool = False) -> dict[str, Any]:
         now = time.monotonic()
@@ -676,10 +678,15 @@ class ClaudeAdapter(PlatformAdapter):
 
         try:
             listed = self._ccam_json(["list", "--json"], timeout=15)
+            now_epoch = time.time()
+            reset_due = self._next_reset_ts is not None and now_epoch >= self._next_reset_ts
+            bypass_cache = force_refresh or (now_epoch - self._last_live_usage_ts >= 120.0) or reset_due
             u_args = ["usage", "--json"]
-            if force_refresh:
+            if bypass_cache:
                 u_args.append("--no-cache")
             usage_list = self._ccam_json(u_args, timeout=25)
+            if bypass_cache:
+                self._last_live_usage_ts = time.time()
             usage_map = {str(item.get("name")): item for item in usage_list if isinstance(item, dict)}
             pick_res = self._run_ccam(["pick", "--dry-run", "--json"], timeout=10)
             if pick_res.returncode == 0 and pick_res.stdout.strip():
@@ -741,12 +748,12 @@ class ClaudeAdapter(PlatformAdapter):
             email = meta.get("email")
             u_item = dict(usage_map.get(name) or {})
 
-            # Overlay live statusline if newer
+            # Overlay live statusline only when usage didn't just come from a live API call and statusline is newer
             line = self._read_statusline(name)
             measured = parse_iso_time(u_item.get("at"))
             limits = dict(u_item.get("limits") or {})
             source = u_item.get("source") or "cache"
-            if line and (measured is None or line["at"] > measured):
+            if source != "live" and line and (measured is None or line["at"] > measured):
                 for wk in ("five_hour", "weekly"):
                     inc = line["limits"].get(wk) or {}
                     if inc.get("known"):
@@ -1007,6 +1014,16 @@ class ClaudeAdapter(PlatformAdapter):
             )
 
         cu_strategy = "distribute" if cu["settings"].get("distribute_sessions_default") else "sticky_priority"
+        upcoming_resets: list[float] = []
+        for a in accounts:
+            if a.status in ("expired", "logged_out"):
+                continue
+            for win in (a.five_hour, a.weekly):
+                if win and win.resets_at:
+                    dt = parse_iso_time(win.resets_at)
+                    if dt is not None and dt > now_utc:
+                        upcoming_resets.append(dt.timestamp())
+        self._next_reset_ts = min(upcoming_resets) if upcoming_resets else None
         available_count = sum(1 for a in accounts if a.status in ("available", "warning"))
         active_account_names = [a.name for a in accounts if a.active_sessions > 0 or a.meta.get("cu_in_use")]
         current_account = (
