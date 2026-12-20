@@ -3,7 +3,9 @@
 Architecture parallels Claude Unlimited (`cu`, :4317) and GCAM Codex-LB (`gu`/`gud`, :24553):
 - Runs strictly on 127.0.0.1:4319, completely isolated from Claude and GPT services.
 - Tracks live active sessions (PIDs & concurrency per account), last_used_at, and cooldowns.
-- Supports 4 real strategies:
+- Supports 5 real strategies:
+    0. session_sticky     : (default) each new session goes to the seat with the fewest live leases,
+                            then slot order; seats under 10% remaining are never picked
     1. concurrent_balance : spread concurrent terminals/agents evenly (like CU distribute / gud)
     2. sticky_priority    : stay on top-priority healthy seat until low quota, then failover
     3. weekly_headroom    : pick highest remaining weekly quota seat
@@ -36,12 +38,27 @@ from .store import HubStore
 AGY_SCHED_HOST = "127.0.0.1"
 AGY_SCHED_PORT = 4319
 ALLOWED_HOSTS = {"127.0.0.1", "localhost"}
-VALID_STRATEGIES = ("concurrent_balance", "sticky_priority", "weekly_headroom", "manual_current")
+VALID_STRATEGIES = ("session_sticky", "concurrent_balance", "sticky_priority", "weekly_headroom", "manual_current")
+DEFAULT_STRATEGY = "session_sticky"
 COOLDOWN_SECONDS = 300.0
+EX_UNAVAILABLE = 69
+EX_TEMPFAIL = 75
 STICKY_MIN_REMAINING = 10.0
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 PROFILE_RUNNER = PROJECT_ROOT / "scripts/agy-profile.sh"
+
+
+AGY_DISPATCHER = Path.home() / ".local/bin/agy"
+
+
+def agy_dispatcher_replaced(path: Path | None = None) -> bool:
+    """True when ~/.local/bin/agy is an ELF binary instead of the hub dispatcher script (e.g. auto-update)."""
+    try:
+        with open(path or AGY_DISPATCHER, "rb") as fh:
+            return fh.read(4) == b"\x7fELF"
+    except OSError:
+        return False
 
 
 def _pid_alive(pid: int | None) -> bool:
@@ -139,7 +156,7 @@ class AgySchedulerEngine:
                     return data
             except (OSError, json.JSONDecodeError):
                 pass
-        return {"current_id": "personal", "strategy": "concurrent_balance", "profiles": []}
+        return {"current_id": "personal", "strategy": DEFAULT_STRATEGY, "profiles": []}
 
     def _save_strategy(self, strategy: str) -> None:
         reg = self._load_registry()
@@ -247,11 +264,12 @@ class AgySchedulerEngine:
         with self._lock:
             self._prune_leases_locked()
             reg, all_cands = self._build_candidates_locked()
-            eff_strategy = strategy if strategy in VALID_STRATEGIES else str(reg.get("strategy") or "concurrent_balance")
+            eff_strategy = strategy if strategy in VALID_STRATEGIES else str(reg.get("strategy") or DEFAULT_STRATEGY)
             if eff_strategy not in VALID_STRATEGIES:
-                eff_strategy = "concurrent_balance"
+                eff_strategy = DEFAULT_STRATEGY
             now = time.time()
             counts = self._active_counts_locked()
+            candidates: int | None = None
 
             if account_id:
                 picked = next((c for c in all_cands if c["id"] == account_id), None)
@@ -285,7 +303,20 @@ class AgySchedulerEngine:
                             }
                         return {"ok": False, "error": "当前没有已登录且可用的 Antigravity 账号参与调度"}
 
-                    if eff_strategy == "concurrent_balance":
+                    if eff_strategy == "session_sticky":
+                        pool = [
+                            c
+                            for c in eligible
+                            if (c["weekly_remaining"] is None or c["weekly_remaining"] >= STICKY_MIN_REMAINING)
+                            and (c["five_remaining"] is None or c["five_remaining"] >= STICKY_MIN_REMAINING)
+                        ]
+                        if not pool:
+                            return {"ok": False, "error": "可用 Antigravity 席位剩余额度都低于 10%，暂不分配新会话"}
+                        pool.sort(key=lambda c: (counts.get(c["id"], 0), c["slot"]))
+                        picked = pool[0]
+                        candidates = len(pool)
+                        reason = f"会话粘性（在用会话 {counts.get(picked['id'], 0)}，可用席位 {candidates}）"
+                    elif eff_strategy == "concurrent_balance":
                         n = len(eligible)
                         cursor = self._rr_cursor % n
                         ordered = sorted(
@@ -354,6 +385,7 @@ class AgySchedulerEngine:
                 "strategy": eff_strategy,
                 "reason": reason,
                 "concurrency": new_conc,
+                "candidates": candidates,
                 "account": {
                     "id": picked["id"],
                     "name": picked["name"],
@@ -422,7 +454,7 @@ class AgySchedulerEngine:
                 "endpoint": f"http://{AGY_SCHED_HOST}:{AGY_SCHED_PORT}",
                 "uptime_seconds": round(now - self.started_at, 1),
                 "memory_mb": _read_rss_mb(os.getpid()),
-                "strategy": str(reg.get("strategy") or "concurrent_balance"),
+                "strategy": str(reg.get("strategy") or DEFAULT_STRATEGY),
                 "concurrency": len(self._leases),
                 "active_accounts": sorted({l["account_name"] for l in self._leases.values()}),
                 "leases": leases_list,
@@ -585,28 +617,27 @@ def _run_dispatched_cli(args: list[str]) -> int:
         "branch": Path(cwd).name,
         "account_id": account_id,
     }
+    if _http_json("GET", "/api/status") is None and not _start_daemon_once():
+        print(
+            "[AGU] Antigravity 调度服务（127.0.0.1:4319）不可用，拉起一次仍失败，已停止启动，不会改用默认账号。\n"
+            "指定账号的入口仍可用：agu --account <账号ID>、agy-personal、agy-withaurelis",
+            file=sys.stderr,
+        )
+        return EX_UNAVAILABLE
     res = _http_json("POST", "/api/lease", lease_payload)
-    lease_id: str | None = None
-
     if res is None:
-        # Fallback to local stateless engine if daemon is not started yet
-        eng = AgySchedulerEngine()
-        data = eng.lease(strategy=strategy, model=model, pid=os.getpid(), cwd=cwd, account_id=account_id)
-        if not data.get("ok"):
-            print(f"[AGU] 调度失败：{data.get('error')}", file=sys.stderr)
-            return 1
-        acc = data["account"]
-        reason = f"{data.get('reason')}（本地回退，未启调度守护进程）"
-        conc = 1
-    else:
-        code, data = res
-        if code != 200 or not data.get("ok"):
-            print(f"[AGU] 调度失败：{data.get('error', f'HTTP {code}')}", file=sys.stderr)
-            return 1
-        acc = data["account"]
-        lease_id = data.get("lease_id")
-        reason = data.get("reason", "")
-        conc = data.get("concurrency", 1)
+        print("[AGU] 调度服务无响应，已停止启动，不会改用默认账号。", file=sys.stderr)
+        return EX_UNAVAILABLE
+    code, data = res
+    if code != 200 or not data.get("ok"):
+        print(f"[AGU] 调度失败：{data.get('error', f'HTTP {code}')}", file=sys.stderr)
+        return EX_TEMPFAIL
+    acc = data["account"]
+    lease_id = data.get("lease_id")
+    reason = data.get("reason", "")
+    conc = data.get("concurrency", 1)
+    if data.get("candidates") == 1:
+        print(f"[AGU] 目前只有 1 个可用 Antigravity 席位（{acc['name']}），新会话都会分到它。", file=sys.stderr)
 
     mode = "default" if acc.get("mode") == "default" else str(acc.get("home_dir") or "")
     print(
@@ -627,6 +658,18 @@ def _run_dispatched_cli(args: list[str]) -> int:
     finally:
         if lease_id:
             _http_json("POST", "/api/release", {"lease_id": lease_id, "rate_limited": False})
+
+
+def _start_daemon_once() -> bool:
+    """Start the scheduler daemon the same way the hub GUI does; True once it answers."""
+    print("[AGU] 调度服务未运行，正在拉起并同步席位额度…", file=sys.stderr)
+    try:
+        from .adapters.antigravity import AntigravityAdapter
+
+        AntigravityAdapter(HubStore())._start_scheduler_daemon()
+    except Exception:  # noqa: BLE001 - any start failure means "unavailable" (exit 69), never a fallback
+        return False
+    return _http_json("GET", "/api/status") is not None
 
 
 def run_daemon(port: int = AGY_SCHED_PORT) -> int:

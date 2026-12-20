@@ -11,13 +11,18 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 mode="$1"
 shift
-bin="${AGY_BIN:-$REAL_HOME/.local/bin/agy}"
+# The official binary, never the ~/.local/bin/agy dispatcher (that would re-enter the hub). A dedicated
+# variable name, so an unrelated AGY_BIN in the caller's environment (agy-staff sets one) is not inherited.
+bin="${AI_HUB_AGY_BIN:-$REAL_HOME/.local/bin/agy.real}"
 if [ ! -x "$bin" ]; then
-  bin="$(command -v agy || true)"
-fi
-if [ -z "$bin" ]; then
-  echo "未找到 agy CLI，请先安装或设置 AGY_BIN。" >&2
+  echo "未找到 agy CLI（$bin），请先安装或设置 AI_HUB_AGY_BIN。" >&2
   exit 127
+fi
+# Seat already assigned: an `agy` started inside this session stays on this seat instead of re-entering the hub.
+export AI_HUB_AGY_SEAT=1
+# Only an explicit `agy update` may replace the binary; background auto-update could overwrite the dispatcher.
+if [ "${1:-}" != update ]; then
+  export AGY_CLI_DISABLE_AUTO_UPDATE=1
 fi
 
 # Always clear gateway overrides so local Google OAuth sign-in is used cleanly.

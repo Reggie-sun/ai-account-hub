@@ -8,6 +8,7 @@ from pathlib import Path
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
 
 from hub.adapters.base import AdapterRegistry, PlatformAdapter
 from hub.models import ServiceState
@@ -82,6 +83,10 @@ class _FakeAdapter(PlatformAdapter):
 
 class TestHubServer(unittest.TestCase):
     def setUp(self) -> None:
+        # Offline: never query the live Mihomo panel (127.0.0.1:8765) for egress state.
+        offline = patch("hub.server.collect_network_state", return_value={"platforms": {}})
+        offline.start()
+        self.addCleanup(offline.stop)
         self._tmp = tempfile.TemporaryDirectory()
         self.store = HubStore(Path(self._tmp.name))
         self.claude = _FakeAdapter("claude", "Claude", running=True)

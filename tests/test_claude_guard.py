@@ -80,7 +80,7 @@ class TestClaudeGuard(unittest.TestCase):
             self.assertEqual(env_ccam["LD_PRELOAD"], str(fake_shim))
 
             with (
-                patch("hub.claude_guard._resolve_ccam_config_dir", return_value=cfg_dir),
+                patch("hub.claude_guard.ensure_pool_config_dir", return_value=cfg_dir),
                 patch("hub.claude_guard.ensure_no_ipv6_lib", return_value=fake_shim),
             ):
                 env_cu = build_claude_env(mode="cu-distribute", base_env=base, account="demo")

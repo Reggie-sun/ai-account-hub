@@ -27,8 +27,10 @@ from typing import Any
 from ..agy_scheduler import (
     AGY_SCHED_HOST,
     AGY_SCHED_PORT,
+    DEFAULT_STRATEGY,
     VALID_STRATEGIES,
     _http_json as _sched_http,
+    agy_dispatcher_replaced,
 )
 from ..models import AccountRecord, QuotaWindow, ServiceState, mask_email, sanitize_text
 from ..store import HubStore
@@ -37,7 +39,7 @@ from .base import AdapterError, PlatformAdapter
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 PROFILE_RUNNER = PROJECT_ROOT / "scripts/agy-profile.sh"
-AGY_BIN = Path.home() / ".local/bin/agy"
+AGY_BIN = Path.home() / ".local/bin/agy.real"  # ~/.local/bin/agy is the AI account hub dispatcher
 AGY_PROFILES_ROOT = Path.home() / ".local/share/agy-profiles"
 CACHE_TTL_SEC = 120.0
 
@@ -209,7 +211,7 @@ class AntigravityAdapter(PlatformAdapter):
                     pass
             data = {
                 "current_id": "personal",
-                "strategy": "concurrent_balance",
+                "strategy": DEFAULT_STRATEGY,
                 "profiles": _default_seed_profiles(),
             }
             self._save_registry_locked(data)
@@ -421,9 +423,9 @@ class AntigravityAdapter(PlatformAdapter):
         reg = self._load_registry()
         profiles: list[dict[str, Any]] = reg.get("profiles") or []
         current_id = str(reg.get("current_id") or "personal")
-        strategy = str(reg.get("strategy") or "concurrent_balance")
+        strategy = str(reg.get("strategy") or DEFAULT_STRATEGY)
         if strategy not in VALID_STRATEGIES:
-            strategy = "concurrent_balance"
+            strategy = DEFAULT_STRATEGY
         sched_status = self._probe_scheduler()
         per_acc_live = (sched_status or {}).get("per_account") or {}
 
@@ -595,6 +597,19 @@ class AntigravityAdapter(PlatformAdapter):
                 }
             )
 
+        if agy_dispatcher_replaced():
+            alerts.append(
+                {
+                    "id": "antigravity-dispatcher-replaced",
+                    "platform": "antigravity",
+                    "severity": "warn",
+                    "title": "~/.local/bin/agy 不再是中枢转交脚本",
+                    "detail": "它现在是官方程序（可能被自动更新覆盖），直接运行 agy 会绕过中枢、用默认席位。"
+                    "请把它移到 ~/.local/bin/agy.real 并恢复转交脚本。",
+                    "timestamp": datetime.now(timezone.utc).isoformat(),
+                }
+            )
+
         local_env = self._detect_local_app()
         sched_running = sched_status is not None
         if not sched_running:
@@ -642,6 +657,12 @@ class AntigravityAdapter(PlatformAdapter):
                 "service": service.to_dict(),
                 "current_strategy": strategy,
                 "strategies": [
+                    {
+                        "id": "session_sticky",
+                        "label": "会话粘性（默认，ai-hub-launch）",
+                        "description": "新会话分给在用会话最少的席位，再按席位顺序；会话内固定不换号，剩余额度低于 10% 的席位不再分配新会话。",
+                        "group": "antigravity",
+                    },
                     {
                         "id": "concurrent_balance",
                         "label": "多分支并发负载均衡（agud）",
@@ -840,7 +861,7 @@ class AntigravityAdapter(PlatformAdapter):
     def scheduler_action(self, action: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
         payload = payload or {}
         if action == "set_strategy":
-            strategy = str(payload.get("strategy") or "concurrent_balance")
+            strategy = str(payload.get("strategy") or DEFAULT_STRATEGY)
             if strategy not in VALID_STRATEGIES:
                 raise AdapterError(f"不支持的 Antigravity 调度策略：{strategy}")
             reg = self._load_registry()

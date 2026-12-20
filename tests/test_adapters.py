@@ -18,6 +18,17 @@ class TestAdapters(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self.store = HubStore(Path(self._tmp.name))
+        # Never talk to the live Antigravity scheduler on :4319: get_snapshot() would push the fake
+        # seats below into it and set_strategy would persist into the real registry.
+        # Likewise never query the live Mihomo panel (127.0.0.1:8765) for the Claude guard's egress state.
+        for target, value in (
+            ("hub.adapters.antigravity._sched_http", None),
+            ("hub.claude_guard.collect_network_state", {"platforms": {}}),
+            ("hub.adapters.antigravity.agy_dispatcher_replaced", False),
+        ):
+            offline = patch(target, return_value=value)
+            offline.start()
+            self.addCleanup(offline.stop)
 
     def tearDown(self) -> None:
         self._tmp.cleanup()

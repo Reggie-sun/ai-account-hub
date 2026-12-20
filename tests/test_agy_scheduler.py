@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
+from contextlib import redirect_stderr
 import http.client
+import io
 import json
 from pathlib import Path
 import tempfile
 import threading
 import unittest
+import unittest.mock
+from unittest.mock import patch
 
+from hub import agy_scheduler
 from hub.adapters.antigravity import AntigravityAdapter
 from hub.agy_scheduler import AgySchedulerEngine, AgySchedulerServer
 from hub.store import HubStore
@@ -138,6 +143,77 @@ class TestAgyScheduler(unittest.TestCase):
         res_h = self.engine.lease(strategy="concurrent_balance", model="gemini-4-hydrogen-high", pid=None)
         self.assertTrue(res_h["ok"])
         self.assertIn(res_h["account"]["id"], {"agy01", "agy02"})
+
+    def test_session_sticky_spreads_concurrent_leases_and_skips_low_seats(self) -> None:
+        first = self.engine.lease(strategy="session_sticky", pid=None)
+        second = self.engine.lease(strategy="session_sticky", pid=None)
+        self.assertTrue(first["ok"] and second["ok"])
+        self.assertEqual(first["account"]["id"], "personal")  # slot order on a tie
+        self.assertEqual(second["account"]["id"], "agy-main")  # fewest live leases first
+        self.assertEqual(first["candidates"], 4)
+
+        accounts = list(self.engine._accounts_cache.values())
+        for acc in accounts:
+            if acc["id"] == "agy01":
+                acc["weekly"] = {"remaining_percent": 5.0, "known": True}
+        self.engine.sync_accounts(accounts)
+        third = self.engine.lease(strategy="session_sticky", pid=None)
+        self.assertEqual(third["account"]["id"], "agy02")  # agy01 is under 10% and skipped
+        self.assertEqual(third["candidates"], 3)
+
+    def test_session_sticky_single_seat_takes_every_lease(self) -> None:
+        accounts = list(self.engine._accounts_cache.values())
+        for acc in accounts:
+            if acc["id"] != "personal":
+                acc["status"] = "logged_out"
+        self.engine.sync_accounts(accounts)
+        leases = [self.engine.lease(strategy="session_sticky", pid=None) for _ in range(2)]
+        self.assertEqual([item["account"]["id"] for item in leases], ["personal", "personal"])
+        self.assertEqual([item["candidates"] for item in leases], [1, 1])
+
+        lease = {
+            "ok": True, "lease_id": "x", "reason": "r", "concurrency": 2, "candidates": 1,
+            "account": {"id": "personal", "name": "个人主账号", "email": "", "mode": "default", "home_dir": None},
+        }
+        proc = unittest.mock.MagicMock()
+        proc.wait.return_value = 0
+        err = io.StringIO()
+        with (
+            patch.object(agy_scheduler, "_http_json", side_effect=[(200, {"status": "ok"}), (200, lease), (200, {})]),
+            patch.object(agy_scheduler.subprocess, "Popen", return_value=proc),
+            redirect_stderr(err),
+        ):
+            self.assertEqual(agy_scheduler.main(["run", "--strategy", "session_sticky", "--", "-p", "hi"]), 0)
+        self.assertIn("只有 1 个可用 Antigravity 席位", err.getvalue())
+
+    def test_session_sticky_is_default_strategy(self) -> None:
+        reg = self.adapter._load_registry()
+        reg.pop("strategy")
+        self.adapter._save_registry(reg)
+        self.assertEqual(self.engine.lease(pid=None)["strategy"], "session_sticky")
+
+    def test_cli_refuses_when_daemon_unavailable(self) -> None:
+        err = io.StringIO()
+        with (
+            patch.object(agy_scheduler, "_http_json", return_value=None),
+            patch.object(agy_scheduler, "_start_daemon_once", return_value=False) as start,
+            patch.object(agy_scheduler.subprocess, "Popen") as popen,
+            redirect_stderr(err),
+        ):
+            rc = agy_scheduler.main(["run", "--strategy", "session_sticky"])
+        self.assertEqual(rc, agy_scheduler.EX_UNAVAILABLE)
+        start.assert_called_once()
+        popen.assert_not_called()
+        self.assertIn("不会改用默认账号", err.getvalue())
+
+    def test_cli_no_eligible_seat_returns_75(self) -> None:
+        with (
+            patch.object(agy_scheduler, "_http_json", side_effect=[(200, {"status": "ok"}), (409, {"ok": False, "error": "none"})]),
+            patch.object(agy_scheduler.subprocess, "Popen") as popen,
+            redirect_stderr(io.StringIO()),
+        ):
+            self.assertEqual(agy_scheduler.main(["run"]), agy_scheduler.EX_TEMPFAIL)
+        popen.assert_not_called()
 
     def test_loopback_http_server_and_non_loopback_rejection(self) -> None:
         with self.assertRaises(ValueError):

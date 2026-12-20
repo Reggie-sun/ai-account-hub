@@ -16,6 +16,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 from .egress import collect_network_state
+from .launch import LaunchError, ensure_pool_config_dir
 from .models import sanitize_text
 from .store import DEFAULT_DATA_DIR, HubStore, _atomic_write_json
 from .terminal import enriched_env
@@ -389,31 +390,12 @@ def is_company_direct_account(account_id: str, shortcut: str | None = None) -> b
     return (CCAM_BROWSER_DIR / "company-direct" / "run").is_file() and account_id in ("company1", "company2")
 
 
-def _resolve_ccam_config_dir(profile: str | None = None) -> Path | None:
-    """Locate CCAM profile config directory for shared Claude Code skills/MCP."""
-    name = (profile or "").strip()
-    if not name:
-        ccam_bin = shutil.which("ccam", path=enriched_env()["PATH"])
-        if ccam_bin:
-            try:
-                res = subprocess.run([ccam_bin, "list", "--json"], capture_output=True, text=True, timeout=6, check=False)
-                if res.returncode == 0:
-                    data = json.loads(res.stdout or "[]")
-                    if isinstance(data, list):
-                        name = next((str(a.get("name")) for a in data if a.get("default") and a.get("name")), "")
-            except (OSError, json.JSONDecodeError, subprocess.TimeoutExpired):
-                name = ""
-    if not name:
-        name = "work"
-    candidate = Path.home() / ".claude" if name == "main" else Path.home() / ".local/share/ccam/profiles" / name
-    return candidate if candidate.is_dir() else None
-
-
 def build_claude_env(
     *,
     mode: str,
     base_env: dict[str, str] | None = None,
     account: str | None = None,
+    pool_config_dir: Path | None = None,
 ) -> dict[str, str]:
     """Build sanitized child environment with telemetry disabled and safe locale."""
     env = dict(base_env if base_env is not None else enriched_env())
@@ -424,9 +406,8 @@ def build_claude_env(
     env.pop("CCAM_RELAY", None)
 
     if mode == "cu-distribute":
-        cfg_dir = _resolve_ccam_config_dir(account)
-        if cfg_dir is not None:
-            env["CLAUDE_CONFIG_DIR"] = str(cfg_dir)
+        # Credential-free shared config: CU picks the account, never a ccam profile's own login.
+        env["CLAUDE_CONFIG_DIR"] = str(pool_config_dir or ensure_pool_config_dir())
         if CU_BIN_DIR.is_dir():
             env["PATH"] = f"{CU_BIN_DIR}:{env.get('PATH', '')}"
     elif mode == "cu-profile":
@@ -522,7 +503,11 @@ def _cli_exec(args: argparse.Namespace) -> int:
         if status["advisory_warnings"]:
             sys.stderr.write("[防封号守卫] 核心通道正常；已开启非必要遥测隔离与 en_US 语言环境。\n")
 
-    env = build_claude_env(mode=args.mode, account=args.account)
+    try:
+        env = build_claude_env(mode=args.mode, account=args.account)
+    except LaunchError as exc:
+        sys.stderr.write(f"[AI 账号中枢] {exc}\n")
+        return exc.code
     target = _resolve_target_argv(args.mode, args.account or "", args.program or "", env)
     os.execvpe(target[0], target, env)
     return 0
