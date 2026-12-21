@@ -39,6 +39,7 @@ from .base import AdapterError, PlatformAdapter
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 PROFILE_RUNNER = PROJECT_ROOT / "scripts/agy-profile.sh"
+AGY_SCHED_UNIT_FILE = Path.home() / ".config/systemd/user/ai-account-hub-agy-scheduler.service"
 AGY_BIN = Path.home() / ".local/bin/agy.real"  # ~/.local/bin/agy is the AI account hub dispatcher
 AGY_PROFILES_ROOT = Path.home() / ".local/share/agy-profiles"
 CACHE_TTL_SEC = 120.0
@@ -876,7 +877,15 @@ class AntigravityAdapter(PlatformAdapter):
         if self._probe_scheduler() is not None:
             return {"ok": True, "message": "Antigravity 并发调度服务 (AGU) 已在运行中。"}
         env = enriched_env({"PYTHONPATH": str(PROJECT_ROOT)})
-        if shutil.which("systemd-run"):
+        if AGY_SCHED_UNIT_FILE.is_file() and shutil.which("systemctl"):
+            # Installed (login-enabled) unit: a transient systemd-run unit of the same name would be refused.
+            subprocess.run(
+                ["systemctl", "--user", "start", "ai-account-hub-agy-scheduler.service"],
+                capture_output=True,
+                timeout=8,
+                check=False,
+            )
+        elif shutil.which("systemd-run"):
             subprocess.run(
                 ["systemctl", "--user", "reset-failed", "ai-account-hub-agy-scheduler.service"],
                 capture_output=True,

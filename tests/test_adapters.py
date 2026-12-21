@@ -407,5 +407,28 @@ class TestAdapters(unittest.TestCase):
         self.assertEqual(self.store.get_settings()["gpt_dispatch_mode"], "gud")
 
 
+    def test_scheduler_start_prefers_installed_unit(self) -> None:
+        from hub.adapters import antigravity as agmod
+
+        ag = agmod.AntigravityAdapter(self.store)
+        with tempfile.TemporaryDirectory() as tmp:
+            unit = Path(tmp) / "ai-account-hub-agy-scheduler.service"
+            for installed, expected in ((True, ["systemctl", "--user", "start"]), (False, ["systemd-run", "--user"])):
+                if installed:
+                    unit.write_text("[Service]\n", encoding="utf-8")
+                elif unit.exists():
+                    unit.unlink()
+                probes = iter([None, {"status": "ok"}])
+                with (
+                    patch.object(agmod, "AGY_SCHED_UNIT_FILE", unit),
+                    patch.object(agmod.shutil, "which", return_value="/usr/bin/x"),
+                    patch.object(agmod.subprocess, "run") as run,
+                    patch.object(ag, "_probe_scheduler", side_effect=lambda: next(probes)),
+                    patch.object(ag, "get_snapshot", return_value={"accounts": []}),
+                ):
+                    ag._start_scheduler_daemon()
+                launched = [c.args[0] for c in run.call_args_list if c.args[0][0] != "systemctl" or "start" in c.args[0]]
+                self.assertEqual(launched[0][: len(expected)], expected, installed)
+
 if __name__ == "__main__":
     unittest.main()
