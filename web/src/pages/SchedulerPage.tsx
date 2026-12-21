@@ -128,14 +128,7 @@ export function SchedulerPage({
               </div>
               <div className="mt-1 flex flex-wrap items-center gap-x-4 gap-y-1 font-mono-data text-[12px]" style={{ color: 'var(--text-muted)' }}>
                 <span>端点 {claudeSvc?.endpoint || 'http://127.0.0.1:4317'}</span>
-                {claude.egress?.ip && (
-                  <span style={{ color: 'var(--text-primary)' }}>
-                    出口 IP {claude.egress.ip}
-                  </span>
-                )}
-                {claude.egress?.secondary?.ip && (
-                  <span>公司直连 {claude.egress.secondary.ip}</span>
-                )}
+                <span>按账号固定 IP · 禁止换线</span>
                 {claudeSvc?.pid && <span>PID {claudeSvc.pid}</span>}
                 {claudeSvc?.uptime_seconds != null && <span>运行 {formatUptime(claudeSvc.uptime_seconds)}</span>}
                 {claudeSvc?.memory_mb != null && <span>内存 {claudeSvc.memory_mb} MB</span>}

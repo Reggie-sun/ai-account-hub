@@ -20,6 +20,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 from .models import sanitize_text
+from .claude_pin import binding, last_check
 from .terminal import enriched_env
 
 PANEL_HOST = "127.0.0.1"
@@ -27,7 +28,6 @@ PANEL_PORT = 8765
 FIXED_US_PANEL_URL = f"http://{PANEL_HOST}:{PANEL_PORT}/#fixedUsPanel"
 
 CLAUDE_COMPANY_CONFIG = Path.home() / ".local/share/ccam-browser/company-direct/config.yaml"
-CLAUDE_PROFILES_DIR = Path.home() / ".local/share/ccam/profiles"
 MIHOMO_RUNTIME_YAML = Path.home() / ".local/share/io.github.clash-verge-rev.clash-verge-rev/codex-mihomo-runtime.yaml"
 AURELIS_PERSONAL_DIR = Path.home() / ".config/aurelis/personal-accounts"
 ANTIGRAVITY_DESKTOP = Path.home() / ".local/share/applications/antigravity.desktop"
@@ -304,53 +304,28 @@ def probe_live_ips() -> dict[str, Any]:
     }
 
 
-def _read_claude_relay_hosts() -> dict[str, str]:
-    """Read ONLY ANTHROPIC_BASE_URL hostname for Claude relay profiles (no secrets)."""
-    hosts: dict[str, str] = {}
-    if not CLAUDE_PROFILES_DIR.is_dir():
-        return hosts
-    for pdir in CLAUDE_PROFILES_DIR.iterdir():
-        if not pdir.is_dir():
-            continue
-        sj = pdir / "settings.json"
-        if not sj.is_file():
-            continue
-        try:
-            data = json.loads(sj.read_text(encoding="utf-8"))
-            env = data.get("env") or {}
-            base_url = env.get("ANTHROPIC_BASE_URL")
-            if isinstance(base_url, str) and base_url.strip():
-                host = urlparse(base_url.strip()).hostname
-                if host:
-                    hosts[pdir.name] = host
-        except (OSError, json.JSONDecodeError, ValueError):
-            continue
-    return hosts
-
-
 def annotate_account_egress(platforms: dict[str, Any], network: dict[str, Any]) -> None:
     """Attach resolved read-only egress IP / route label onto each account record."""
     net_platforms = network.get("platforms") or {}
     claude_net = net_platforms.get("claude") or {}
     gpt_net = net_platforms.get("gpt") or {}
-    claude_relays = _read_claude_relay_hosts()
-    company_sec = claude_net.get("secondary") or {}
-
     for pid, pdata in platforms.items():
         accounts = pdata.get("accounts") or []
         if pid == "claude":
             for acc in accounts:
-                name = str(acc.get("name") or acc.get("id") or "")
-                if name.startswith("company") and company_sec.get("ip"):
-                    port = company_sec.get("port")
-                    acc["egress_ip"] = company_sec["ip"]
-                    acc["egress_label"] = f"公司直连{f' :{port}' if port else ''}"
-                elif name in claude_relays:
-                    acc["egress_ip"] = None
-                    acc["egress_label"] = f"中转 {claude_relays[name]}"
+                try:
+                    uid, ip, _ = binding(str(acc.get("id") or acc.get("name") or ""))
+                except (OSError, ValueError, TypeError, KeyError, AttributeError):
+                    acc.update(egress_ip=None, egress_label="固定 IP 未确认 · 已阻止",
+                               status="disabled", status_label="绑定异常", enabled=False)
                 else:
-                    acc["egress_ip"] = claude_net.get("ip")
-                    acc["egress_label"] = claude_net.get("node") or "主代理出口"
+                    ok, at = last_check(uid, ip)
+                    label = "账号固定 IP · 尚未校验"
+                    if ok is not None:
+                        label = f"账号固定 IP · {at} " + ("校验通过" if ok else "校验失败，已阻止")
+                    if ok is False:
+                        acc.update(status="disabled", status_label="出口异常")
+                    acc.update(egress_ip=ip, egress_label=label)
         elif pid == "gpt":
             auth_ver = gpt_net.get("auth_ip_version")
             route_suffix = f"固定 IP :17989{f' · 登录 {auth_ver}' if auth_ver else ''}"

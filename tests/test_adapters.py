@@ -264,6 +264,69 @@ class TestAdapters(unittest.TestCase):
         self.assertEqual(by_id["company2"]["status"], "available")
         self.assertEqual(by_id["work"]["status"], "expired")
 
+    def test_claude_adapter_access_token_expired_uses_live_cu_when_healthy(self) -> None:
+        adapter = ClaudeAdapter(self.store)
+        fake_list = [
+            {"slot": 2, "name": "work", "email": "u@example.com", "default": False, "plan": "Claude Pro"},
+            {"slot": 12, "name": "company2", "email": "u@example.com", "default": True, "plan": "Claude Pro"},
+        ]
+        fake_usage = [
+            {"name": "work", "slot": 2, "status": "expired", "error": "login expired → `ccam login work`"},
+            {
+                "name": "company2",
+                "slot": 12,
+                "status": "expired",
+                "source": "cache",
+                "limits": {
+                    "five_hour": {"percent": 0, "resets_at": "0001-01-01T00:00:00Z", "known": True},
+                    "weekly": {"percent": 0, "resets_at": "0001-01-01T00:00:00Z", "known": True},
+                },
+                "error": "access token expired; `ccam company2` renews it when it starts",
+            },
+        ]
+        fake_cu = {
+            "online": True,
+            "service": ServiceState(id="claude-unlimited", name="CU", platform="claude", managed_by_hub=True, installed=True, running=True),
+            "status": {"current_profile_id": "p_ok"},
+            "profiles": [
+                {
+                    "id": "p_ok",
+                    "name": "u@example.com",
+                    "kind": "oauth",
+                    "plan": "pro",
+                    "priority": 1,
+                    "enabled": True,
+                    "automatic": True,
+                    "state": "eligible",
+                    "usage_5h_percent": 10.0,
+                    "usage_5h_resets_at": "2099-01-01T05:00:00Z",
+                    "usage_7d_percent": 18.0,
+                    "usage_7d_resets_at": "2099-01-05T00:00:00Z",
+                }
+            ],
+            "settings": {"distribute_sessions_default": True},
+            "branch_pins": [],
+        }
+        with (
+            patch.object(adapter, "_probe_cu", return_value=fake_cu),
+            patch.object(adapter, "_ccam_json", side_effect=[fake_list, fake_usage]),
+            patch.object(adapter, "_run_ccam", return_value=subprocess.CompletedProcess(["ccam"], 0, '{"name":"company2"}', "")),
+            patch.object(adapter, "_read_ccam_config", return_value={"default": "company2", "auto_strategy": "headroom", "auto_switch": True}),
+            patch.object(adapter, "_ccam_running_sessions", return_value=0),
+            patch.object(adapter, "_read_statusline", return_value=None),
+        ):
+            snap = adapter.get_snapshot(mask_emails=True)
+
+        by_id = {a["id"]: a for a in snap["accounts"]}
+        self.assertEqual(by_id["company2"]["status"], "available")
+        self.assertEqual(by_id["company2"]["status_label"], "可用")
+        self.assertEqual(by_id["company2"]["five_hour"]["remaining_percent"], 90.0)
+        self.assertEqual(by_id["company2"]["weekly"]["remaining_percent"], 82.0)
+        self.assertIsNone(by_id["company2"]["error_reason"])
+        self.assertEqual(by_id["work"]["status"], "expired")
+        self.assertEqual(snap["summary"]["available"], 1)
+        self.assertFalse(any(al["account_id"] == "company2" for al in snap["alerts"]))
+
     def test_claude_adapter_auto_bypasses_cache_periodically_and_after_reset(self) -> None:
         from datetime import datetime, timezone
         import time as _time

@@ -87,7 +87,7 @@ export function OverviewPage({
   const claudeService = claude?.services.find((s) => s.managed_by_hub);
   const gptService = gpt?.services.find((s) => s.managed_by_hub);
   const agService = antigravity?.services.find((s) => s.managed_by_hub);
-  const claudeEgress = claude?.egress;
+  const claudeIP = claude?.accounts.find(a => a.name === claude.summary.current_account)?.egress_ip;
   const gptEgress = gpt?.egress;
   const agEgress = antigravity?.egress;
   const lastProbe = snapshot.network?.last_probe;
@@ -259,16 +259,9 @@ export function OverviewPage({
                     status={claudeService?.running ? 'running' : 'stopped'}
                     label={claudeService?.running ? `CU 运行中 · :${claudeService.port}` : 'CU 已停止'}
                   />
-                  {claudeEgress?.ip && (
-                    <span className="hub-tag font-mono-data" title={`主出口节点：${claudeEgress.node || claudeEgress.ip}`}>
-                      出口 IP {claudeEgress.ip}
-                    </span>
-                  )}
-                  {claudeEgress?.secondary?.ip && (
-                    <span className="hub-tag font-mono-data" title={`公司直连代理 ${claudeEgress.secondary.proxy || ''}`}>
-                      公司直连 {claudeEgress.secondary.ip}
-                    </span>
-                  )}
+                  <span className="hub-tag font-mono-data">
+                    {claudeIP ? `默认账号固定 IP ${claudeIP}` : '默认账号固定 IP 未确认'}
+                  </span>
                   {claudeService?.pid && (
                     <span className="font-mono-data text-[11.5px]" style={{ color: 'var(--text-muted)' }}>
                       PID {claudeService.pid}
@@ -519,12 +512,12 @@ export function OverviewPage({
               <div className="mt-2 flex flex-wrap gap-x-5 gap-y-1 font-mono-data text-[12px]" style={{ color: 'var(--text-secondary)' }}>
                 {lastProbe.results.claude_main && (
                   <span>
-                    Claude 主出口：{lastProbe.results.claude_main.ok ? `${lastProbe.results.claude_main.ip} (${lastProbe.results.claude_main.version})` : '未确认'}
+                    系统代理探测：{lastProbe.results.claude_main.ok ? `${lastProbe.results.claude_main.ip} (${lastProbe.results.claude_main.version})` : '未确认'}
                   </span>
                 )}
                 {lastProbe.results.claude_company && (
                   <span>
-                    Claude 公司直连：{lastProbe.results.claude_company.ok ? `${lastProbe.results.claude_company.ip} (${lastProbe.results.claude_company.version})` : '未确认'}
+                    公司代理探测：{lastProbe.results.claude_company.ok ? `${lastProbe.results.claude_company.ip} (${lastProbe.results.claude_company.version})` : '未确认'}
                   </span>
                 )}
                 {lastProbe.results.gpt_chat && (

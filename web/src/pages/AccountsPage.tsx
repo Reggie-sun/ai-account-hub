@@ -182,21 +182,8 @@ export function AccountsPage({
             <div className="flex flex-wrap items-center gap-x-5 gap-y-1.5" style={{ color: 'var(--text-secondary)' }}>
               <span className="inline-flex items-center gap-1.5">
                 <Globe size={14} style={{ color: 'var(--text-muted)' }} aria-hidden="true" />
-                主出口 IP：
-                <strong className="font-mono-data font-medium" style={{ color: 'var(--text-primary)' }}>
-                  {platform.egress?.ip || '未知'}
-                </strong>
-                {platform.egress?.node && <span style={{ color: 'var(--text-muted)' }}>({platform.egress.node})</span>}
+                每个账号固定一个 IP，验证失败时停止连接
               </span>
-              {platform.egress?.secondary?.ip && (
-                <span>
-                  公司直连 IP：
-                  <strong className="font-mono-data font-medium" style={{ color: 'var(--text-primary)' }}>
-                    {platform.egress.secondary.ip}
-                  </strong>
-                  <span style={{ color: 'var(--text-muted)' }}> (:{platform.egress.secondary.port})</span>
-                </span>
-              )}
               <span>
                 默认账号：<strong className="font-medium" style={{ color: 'var(--text-primary)' }}>{platform.summary.current_account || '未设置'}</strong>
               </span>
@@ -522,7 +509,7 @@ export function AccountsPage({
                           style={{ color: 'var(--text-secondary)' }}
                           title={acc.egress_label || undefined}
                         >
-                          {acc.egress_ip ? `IP ${acc.egress_ip}` : acc.egress_label}
+                          {acc.egress_ip ? `${pid === "claude" ? "固定 IP" : "IP"} ${acc.egress_ip}` : acc.egress_label}
                         </div>
                       )}
                     </td>

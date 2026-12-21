@@ -64,15 +64,17 @@ class TestEgress(unittest.TestCase):
             },
             "gpt": {"accounts": [{"id": "1", "name": "账号 42"}]},
         }
-        with patch("hub.egress._read_claude_relay_hosts", return_value={"work": "relay.example.com"}):
+        with patch("hub.egress.binding", side_effect=[
+            ("uuid", "198.51.100.25", 18925), ValueError(), ("uuid2", "203.0.113.33", 18926)
+        ]):
             annotate_account_egress(platforms, network)
 
         c_accs = {a["id"]: a for a in platforms["claude"]["accounts"]}
         self.assertEqual(c_accs["company2"]["egress_ip"], "198.51.100.25")
-        self.assertIn("公司直连", c_accs["company2"]["egress_label"])
+        self.assertIn("固定 IP", c_accs["company2"]["egress_label"])
         self.assertIsNone(c_accs["work"]["egress_ip"])
-        self.assertEqual(c_accs["work"]["egress_label"], "中转 relay.example.com")
-        self.assertEqual(c_accs["main"]["egress_ip"], "203.0.113.10")
+        self.assertEqual(c_accs["work"]["egress_label"], "固定 IP 未确认 · 已阻止")
+        self.assertEqual(c_accs["main"]["egress_ip"], "203.0.113.33")
 
         g_acc = platforms["gpt"]["accounts"][0]
         self.assertEqual(g_acc["egress_ip"], "203.0.113.10")

@@ -29,6 +29,7 @@ from ..models import (
     sanitize_text,
     to_iso,
 )
+from ..claude_pin import binding
 from ..claude_guard import build_guarded_launch_argv, collect_guard_status
 from ..store import HubStore
 from ..terminal import enriched_env, launch_in_terminal
@@ -713,15 +714,19 @@ class ClaudeAdapter(PlatformAdapter):
         # Pre-assign CU profiles so an active ("ok") or default CCAM slot ALWAYS wins over an expired duplicate email
         ccam_to_cu: dict[str, dict[str, Any]] = {}
         def _match_rank(m: dict[str, Any]) -> tuple[int, int]:
-            st = str((usage_map.get(str(m.get("name") or "")) or {}).get("status") or "unknown")
+            u = usage_map.get(str(m.get("name") or "")) or {}
+            st = str(u.get("status") or "unknown")
+            err = str(u.get("error") or "").lower()
             if st == "ok":
                 tier = 0
             elif m.get("default"):
                 tier = 1
             elif st not in ("expired", "logged_out"):
                 tier = 2
-            else:
+            elif st == "expired" and "access token expired" in err:
                 tier = 3
+            else:
+                tier = 4
             return (tier, int(m.get("slot") or 999))
 
         ordered_for_match = sorted(listed, key=_match_rank)
@@ -767,6 +772,19 @@ class ClaudeAdapter(PlatformAdapter):
             cp = ccam_to_cu.get(name)
 
             raw_status = str(u_item.get("status") or "unknown")
+            raw_error = str(u_item.get("error") or "")
+            cu_state = str(cp.get("state") or "") if (cp and cu["online"]) else ""
+            # When CCAM only reports an unrefreshed access token while the linked live CU profile
+            # is actively healthy, surface CU's live state/usage instead of falsely marking expired.
+            ccam_renewable_with_live_cu = bool(
+                raw_status == "expired"
+                and "access token expired" in raw_error.lower()
+                and cu["online"]
+                and cp is not None
+                and cu_state in ("eligible", "draining", "exhausted", "cooldown")
+            )
+            effective_raw_status = "ok" if ccam_renewable_with_live_cu else raw_status
+
             five_raw = limits.get("five_hour") or {}
             week_raw = limits.get("weekly") or {}
 
@@ -778,7 +796,7 @@ class ClaudeAdapter(PlatformAdapter):
             week_reset = week_raw.get("resets_at") if week_known else None
 
             # Fallback to CU percentages ONLY when CU is live/online and window is not expired/stale
-            if cu["online"] and raw_status not in ("expired", "logged_out") and cp:
+            if cu["online"] and effective_raw_status not in ("expired", "logged_out") and cp:
                 if five_used is None and cp.get("usage_5h_percent") is not None:
                     r5 = parse_iso_time(cp.get("usage_5h_resets_at"))
                     if r5 is None or r5 > now_utc:
@@ -807,7 +825,6 @@ class ClaudeAdapter(PlatformAdapter):
 
             cu_enabled = bool(cp.get("enabled", True)) if cp else True
             cu_auto = bool(cp.get("automatic", False)) if cp else None
-            cu_state = str(cp.get("state") or "") if (cp and cu["online"]) else ""
             cu_in_use = bool(cu["online"] and cp and (cp.get("in_use_now") or cp["id"] == cu_current_id))
 
             # Derive clear status & actionable reason
@@ -819,11 +836,11 @@ class ClaudeAdapter(PlatformAdapter):
                 status = "disabled"
                 status_label = "已停用"
                 err_reason = "已在 CU 调度池中手动停用"
-            elif raw_status == "logged_out":
+            elif effective_raw_status == "logged_out":
                 status = "logged_out"
                 status_label = "未登录"
                 err_reason = "账号尚未登录，需点击「登录/重新授权」完成认证。"
-            elif raw_status == "expired" or (cu["online"] and cu_state == "auth_invalid"):
+            elif effective_raw_status == "expired" or (cu["online"] and cu_state == "auth_invalid"):
                 status = "expired"
                 status_label = "登录已过期"
                 err_reason = sanitize_text(u_item.get("error") or "OAuth 登录态已过期，需重新授权登录。")
@@ -840,14 +857,14 @@ class ClaudeAdapter(PlatformAdapter):
             elif five_win.remaining_percent is not None and five_win.remaining_percent <= 15:
                 status = "warning"
                 status_label = "余量偏低"
-            elif raw_status == "ok" or cu_state in ("eligible", "draining"):
+            elif effective_raw_status == "ok" or cu_state in ("eligible", "draining"):
                 status = "available"
                 status_label = "可用"
 
             ccam_running = self._ccam_running_sessions(name)
             cu_agents = int(cu_live_agents.get(cp["id"], 0)) if cp else 0
             burn_tps = burn_rates.get(name, 0.0)
-            eta_min = self._burn.note_quota(name, five_used) if (five_used is not None and raw_status == "ok") else None
+            eta_min = self._burn.note_quota(name, five_used) if (five_used is not None and effective_raw_status == "ok") else None
             if burn_tps < 1.0:
                 eta_min = None
 
@@ -1088,14 +1105,7 @@ class ClaudeAdapter(PlatformAdapter):
     def platform_action(self, action: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
         payload = payload or {}
         if action == "add_account":
-            target = payload.get("target", "ccam")
-            if target == "cu":
-                res = launch_in_terminal(["cu", "add-account"], title="Claude · 添加 CU 账号")
-                self.store.record_audit("claude", "已启动 CU 添加账号终端流程")
-                return {"ok": True, "message": "已打开终端，请在浏览器完成 Claude 官方授权。", **res}
-            res = launch_in_terminal(["ccam", "add"], title="Claude · CCAM 添加账号")
-            self.store.record_audit("claude", "已启动 CCAM 添加账号终端流程")
-            return {"ok": True, "message": "已打开终端，请按提示完成 CCAM 账号添加与登录。", **res}
+            raise AdapterError("新账号须先登记唯一固定 IP，未绑定时禁止登录。")
         if action == "open_cu_dashboard":
             if not self._probe_cu()["online"]:
                 raise AdapterError("CU 调度服务未运行，请先启动后再打开原生后台。")
@@ -1133,6 +1143,14 @@ class ClaudeAdapter(PlatformAdapter):
             raise AdapterError(f"未找到 Claude 账号：{account_id}")
         cu_id = (acc.get("meta") or {}).get("cu_profile_id")
         is_cu_only = bool((acc.get("meta") or {}).get("cu_only"))
+
+        if action in {"set_current", "enable", "resume", "join_scheduler", "reauth", "open_terminal"}:
+            try:
+                uid, _, _ = binding(account_id)
+                if cu_id and binding("cu:" + str(cu_id))[0] != uid:
+                    raise ValueError("身份不一致")
+            except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+                raise AdapterError("账号身份或固定 IP 绑定异常，操作已阻止。") from exc
 
         if action == "set_note":
             note = self.store.set_note("claude", account_id, str(payload.get("note") or ""))
@@ -1216,8 +1234,9 @@ class ClaudeAdapter(PlatformAdapter):
 
         if action == "reauth":
             if is_cu_only or payload.get("target") == "cu":
-                target_name = acc.get("email") or acc["name"]
-                res = launch_in_terminal(["cu", "reauth", str(target_name)], title=f"Claude · CU 重新授权 ({account_id})")
+                if not cu_id:
+                    raise AdapterError("没有关联的 CU 身份，已阻止授权。")
+                res = launch_in_terminal(["cu", "reauth", "--profile-id", str(cu_id)], title=f"Claude · CU 重新授权 ({account_id})")
                 self.store.record_audit("claude", f"启动 CU 重新授权：{account_id}", account=account_id)
                 return {"ok": True, "message": "已打开终端执行 CU 重新授权。", **res}
             res = launch_in_terminal(["ccam", "login", account_id], title=f"Claude · CCAM 重新登录 ({account_id})")
