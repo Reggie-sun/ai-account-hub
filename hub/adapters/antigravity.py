@@ -300,74 +300,44 @@ class AntigravityAdapter(PlatformAdapter):
             return cached
 
         checked_iso = datetime.now(timezone.utc).isoformat()
-        if not self._has_isolated_state(prof):
+        def failed(error: str | None = None, *, network: bool = False) -> dict[str, Any]:
+            # Only an explicit sign-out or absent seat state warrants a login prompt.
             result = {
-                "checked_ts": now,
-                "checked_at": checked_iso,
-                "signed_in": False,
-                "signed_in_email": None,
-                "five_hour": None,
-                "weekly": None,
-                "scoped": [],
-                "models_desc": None,
-                "error": None,
+                "checked_ts": now, "checked_at": checked_iso, "signed_in": False,
+                "signed_in_email": None, "five_hour": None, "weekly": None,
+                "scoped": [], "models_desc": None, "error": error, "network": network,
             }
             with self._lock:
                 self._cache[pid] = result
             return result
 
         if not PROFILE_RUNNER.is_file():
-            result = {
-                "checked_ts": now,
-                "checked_at": checked_iso,
-                "signed_in": False,
-                "signed_in_email": None,
-                "five_hour": None,
-                "weekly": None,
-                "scoped": [],
-                "models_desc": None,
-                "error": "缺少 agy-profile.sh 启动脚本",
-            }
-            with self._lock:
-                self._cache[pid] = result
-            return result
+            return failed("缺少 agy-profile.sh 启动脚本")
+        if not self._has_isolated_state(prof):
+            if prof.get("mode") == "default":
+                return failed("未找到 agy CLI，无法检查登录状态。")
+            return failed()
 
         env = enriched_env()
         try:
             st = self._run_isolated_cmd(self._runner_cmd(prof, "login", "--status"), timeout=18, env=env)
-        except Exception as exc:
-            if cached and cached.get("signed_in"):
-                return cached
-            result = {
-                "checked_ts": now,
-                "checked_at": checked_iso,
-                "signed_in": False,
-                "signed_in_email": None,
-                "five_hour": None,
-                "weekly": None,
-                "scoped": [],
-                "models_desc": None,
-                "error": sanitize_text(str(exc), 160),
-            }
-            return result
+        except subprocess.TimeoutExpired:
+            return failed("登录检查超时，稍后自动重试。", network=True)
+        except OSError:
+            return failed("无法运行 agy 登录检查，请检查 CLI 安装和权限。")
 
         combined = f"{st.stdout}\n{st.stderr}"
         m = _SIGNED_IN_RE.search(combined)
         if st.returncode != 0 or not m:
-            result = {
-                "checked_ts": now,
-                "checked_at": checked_iso,
-                "signed_in": False,
-                "signed_in_email": None,
-                "five_hour": None,
-                "weekly": None,
-                "scoped": [],
-                "models_desc": None,
-                "error": None,
-            }
-            with self._lock:
-                self._cache[pid] = result
-            return result
+            if re.search(r"(?im)^(?:error: *)?(?:not signed in|not logged in|signed out)\b|\binvalid_grant\b", combined):
+                return failed()
+            if re.search(
+                r"\b(?:EOF|DNS|timeout|dial tcp|no such host|timed out|deadline exceeded|"
+                r"connection (?:reset|refused)|network is unreachable|proxyconnect|TLS handshake)\b",
+                combined, re.I,
+            ):
+                return failed("无法连接 Google 验证登录，请检查网络或代理。恢复后将自动重试。", network=True)
+            return failed("无法确认登录状态，请检查 agy CLI 或稍后刷新。")
 
         signed_email = m.group(1).strip()
         five_hour = None
@@ -438,7 +408,9 @@ class AntigravityAdapter(PlatformAdapter):
                     for pid, fut in futs.items():
                         try:
                             probed_map[pid] = fut.result(timeout=40)
-                        except Exception as exc:
+                        except Exception:
+                            with self._lock:
+                                self._cache.pop(pid, None)
                             probed_map[pid] = {
                                 "checked_at": datetime.now(timezone.utc).isoformat(),
                                 "signed_in": False,
@@ -447,7 +419,7 @@ class AntigravityAdapter(PlatformAdapter):
                                 "weekly": None,
                                 "scoped": [],
                                 "models_desc": None,
-                                "error": sanitize_text(str(exc), 160),
+                                "error": "登录检查未完成，请稍后刷新。",
                             }
 
         accounts: list[dict[str, Any]] = []
@@ -474,18 +446,14 @@ class AntigravityAdapter(PlatformAdapter):
             scoped: list[QuotaWindow] = pr.get("scoped") or []
 
             error_reason: str | None = None
-            if not signed_in:
+            if not signed_in and pr.get("error"):
+                status = "unknown"
+                status_label = "网络异常" if pr.get("network") else "登录状态未知"
+                error_reason = pr["error"]
+            elif not signed_in:
                 status = "logged_out"
                 status_label = "待登录授权"
-                if prof.get("mode") == "isolated":
-                    error_reason = (
-                        f"该企业席位（{display_email}）已在 Google Workspace 完成创建与许可分配，"
-                        "尚未在本机完成首次 OAuth 登录。点击「重新授权」即可在独立隔离目录登录，不影响个人主账号。"
-                    )
-                else:
-                    error_reason = "当前本机默认 agy CLI 尚未登录，点击「重新授权」完成登录。"
-                if pr.get("error"):
-                    error_reason = f"{error_reason}（{pr['error']}）"
+                error_reason = "尚未登录或授权已失效，请点击「重新授权」完成登录。"
             elif self._identity_mismatch(prof, pr.get("signed_in_email")):
                 status = "unknown"
                 status_label = "登录了错误账号"
@@ -580,6 +548,22 @@ class AntigravityAdapter(PlatformAdapter):
         if sched_status is not None:
             _sched_http("POST", "/api/sync-accounts", {"accounts": accounts}, port=AGY_SCHED_PORT, timeout=1.2)
 
+        unverified = [
+            a for a in accounts
+            if a["status"] == "unknown" and not probed_map[a["id"]].get("signed_in")
+        ]
+        if unverified:
+            all_network = all(probed_map[a["id"]].get("network") for a in unverified)
+            detail = unverified[0]["error_reason"] if all_network else "请在账号页查看各账号的检查结果。"
+            alerts.append({
+                "id": "antigravity-login-unverified",
+                "platform": "antigravity",
+                "severity": "warn",
+                "title": f"Antigravity 有 {len(unverified)} 个账号暂时无法验证登录",
+                "detail": detail + " 这些账号未计入本次可用账号数。",
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+            })
+
         unauth_team = [a for a in accounts if a["status"] == "logged_out"]
         if unauth_team:
             names = "、".join(a["name"] for a in unauth_team[:5])
@@ -588,8 +572,8 @@ class AntigravityAdapter(PlatformAdapter):
                     "id": "antigravity-unauth-seats",
                     "platform": "antigravity",
                     "severity": "warn",
-                    "title": f"Antigravity 有 {len(unauth_team)} 个企业席位待首次登录授权",
-                    "detail": f"{names} 已按隔离目录登记完成，可在 Antigravity 账号页点击「重新授权」逐个完成 Google OAuth 登录并自动读取额度。",
+                    "title": f"Antigravity 有 {len(unauth_team)} 个账号待登录授权",
+                    "detail": f"{names} 可在 Antigravity 账号页点击「重新授权」逐个完成 Google OAuth 登录并自动读取额度。",
                     "account_id": unauth_team[0]["id"],
                     "account_name": unauth_team[0]["name"],
                     "timestamp": datetime.now(timezone.utc).isoformat(),

@@ -721,6 +721,18 @@ def plan_antigravity(args: list[str], env: dict[str, str], *, dry_run: bool) -> 
     passthrough = agy_passthrough_reason(args, env)
     if passthrough:
         native_env = dict(env)
+        if args and args[0] in {"login", "logout", "models", "usage"} and not any(
+            key.startswith("AGY_LLM_GATEWAY_") for key in env
+        ):
+            from .agy_proxy import desktop_proxy
+
+            proxy = desktop_proxy()
+            if proxy:
+                for key in ("HTTP_PROXY", "HTTPS_PROXY"):
+                    if not (env.get(key) or env.get(key.lower())):
+                        native_env[key] = native_env[key.lower()] = proxy
+                if not (env.get("NO_PROXY") or env.get("no_proxy")):
+                    native_env["NO_PROXY"] = native_env["no_proxy"] = "localhost,127.0.0.1,::1"
         if args and args[0] == "update":
             native_env.pop(AGY_NO_AUTO_UPDATE_ENV, None)  # an explicit update must be allowed to run
         else:

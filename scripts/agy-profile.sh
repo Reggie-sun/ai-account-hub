@@ -30,12 +30,14 @@ unset AGY_LLM_GATEWAY_URL AGY_LLM_GATEWAY_API_KEY AGY_LLM_GATEWAY_HEADERS
 unset AGY_LLM_GATEWAY_MODELS AGY_LLM_GATEWAY_WIRE_PROTOCOL AGY_LLM_GATEWAY_CA_CERT
 unset GEMINI_API_KEY GOOGLE_API_KEY GOOGLE_APPLICATION_CREDENTIALS
 
-# Ensure loopback proxy is present even when launched from systemd GUI session.
-export HTTP_PROXY="${HTTP_PROXY:-http://127.0.0.1:17897}"
-export HTTPS_PROXY="${HTTPS_PROXY:-http://127.0.0.1:17897}"
+# Resolve against the real desktop before HOME switches to an isolated seat.
+desktop_proxy="$(/usr/bin/python3 -I "$SCRIPT_DIR/../hub/agy_proxy.py")"
+default_proxy="${desktop_proxy:-http://127.0.0.1:17897}"
+export HTTP_PROXY="${HTTP_PROXY:-${http_proxy:-$default_proxy}}"
+export HTTPS_PROXY="${HTTPS_PROXY:-${https_proxy:-$default_proxy}}"
 export http_proxy="${http_proxy:-$HTTP_PROXY}"
 export https_proxy="${https_proxy:-$HTTPS_PROXY}"
-export NO_PROXY="${NO_PROXY:-localhost,127.0.0.1,::1}"
+export NO_PROXY="${NO_PROXY:-${no_proxy:-localhost,127.0.0.1,::1}}"
 export no_proxy="${no_proxy:-$NO_PROXY}"
 
 if [ "$mode" = "default" ]; then
