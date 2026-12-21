@@ -78,3 +78,7 @@ agud
 ## 开源协议
 
 [MIT License](LICENSE)
+
+## Claude fixed egress
+
+[重启后固定代理无法连接时的诊断、NetworkManager 修复与回滚](docs/claude-fixed-egress.md)
