@@ -3,6 +3,7 @@ import {
   AlertCircle,
   Check,
   KeyRound,
+  Monitor,
   Pause,
   Play,
   RefreshCw,
@@ -373,6 +374,17 @@ export function AccountDrawer({
               <Terminal size={13.5} aria-hidden="true" />
               打开终端
             </button>
+            {account.capabilities.open_desktop_app && (
+              <button
+                type="button"
+                disabled={isBusy('open_desktop_app')}
+                onClick={() => onAction(account, 'open_desktop_app')}
+                className="hub-btn-secondary h-8 text-[12.5px]"
+              >
+                <Monitor size={13.5} aria-hidden="true" />
+                启动桌面端
+              </button>
+            )}
             <button
               type="button"
               disabled={!account.capabilities.reauth}

@@ -665,7 +665,7 @@ class AntigravityPlanTests(unittest.TestCase):
     def test_scheduler_route(self) -> None:
         with patch.object(launch, "probe_tcp", return_value=True):
             plan = plan_antigravity(["--model", "x"], {}, dry_run=False)
-        self.assertEqual(plan["scheduler_args"], ["run", "--strategy", "session_sticky", "--", "--model", "x"])
+        self.assertEqual(plan["scheduler_args"], ["run", "--", "--model", "x"])
         plan = plan_antigravity(["models"], {}, dry_run=False)
         self.assertEqual(plan["argv"], [str(launch.AGY_REAL), "models"])
 

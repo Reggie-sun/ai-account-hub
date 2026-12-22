@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import {
   ExternalLink,
   Globe,
+  Monitor,
   OctagonX,
   Pause,
   Play,
@@ -833,6 +834,14 @@ export function SchedulerPage({
                 >
                   <Terminal size={13} aria-hidden="true" />
                   并发负载均衡启动 (agud)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onPlatformAction('antigravity', 'launch_desktop_app')}
+                  className="hub-btn-secondary h-8 text-[12.5px]"
+                >
+                  <Monitor size={13} aria-hidden="true" />
+                  按当前策略启动桌面 APP (agu-app)
                 </button>
               </div>
 

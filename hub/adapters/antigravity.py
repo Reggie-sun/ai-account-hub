@@ -39,6 +39,7 @@ from .base import AdapterError, PlatformAdapter
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 PROFILE_RUNNER = PROJECT_ROOT / "scripts/agy-profile.sh"
+DESKTOP_APP_RUNNER = PROJECT_ROOT / "scripts/agy-app.sh"
 AGY_SCHED_UNIT_FILE = Path.home() / ".config/systemd/user/ai-account-hub-agy-scheduler.service"
 AGY_BIN = Path.home() / ".local/bin/agy.real"  # ~/.local/bin/agy is the AI account hub dispatcher
 AGY_PROFILES_ROOT = Path.home() / ".local/share/agy-profiles"
@@ -263,6 +264,22 @@ class AntigravityAdapter(PlatformAdapter):
     def _runner_cmd(self, prof: dict[str, Any], *agy_args: str) -> list[str]:
         mode = "default" if prof.get("mode") == "default" else str(prof.get("home_dir") or "")
         return [str(PROFILE_RUNNER), mode, *agy_args]
+
+    def _launch_desktop_app_for_profile(self, prof: dict[str, Any]) -> None:
+        mode = "default" if prof.get("mode") == "default" else str(prof.get("home_dir") or "")
+        if not mode:
+            raise AdapterError(f"账号 {prof.get('name') or prof.get('id')} 缺少隔离目录，无法启动桌面端。")
+        res = subprocess.run(
+            [str(DESKTOP_APP_RUNNER), mode],
+            capture_output=True,
+            text=True,
+            env=enriched_env(),
+            timeout=10,
+            check=False,
+        )
+        if res.returncode != 0:
+            err = (res.stderr or res.stdout or "").strip() or f"exit {res.returncode}"
+            raise AdapterError(f"启动 Antigravity 桌面端失败：{sanitize_text(err, 220)}")
 
     def _login_cmd(self, prof: dict[str, Any]) -> list[str]:
         """Login command; isolated seats pre-fill the expected Google account via login_hint."""
@@ -616,6 +633,7 @@ class AntigravityAdapter(PlatformAdapter):
                     "toggle_enabled": True,
                     "remove": not bool(prof.get("builtin")),
                     "open_terminal": True,
+                    "open_desktop_app": True,
                 },
                 meta={
                     "mode": prof.get("mode"),
@@ -729,7 +747,7 @@ class AntigravityAdapter(PlatformAdapter):
                     {
                         "id": "session_sticky",
                         "label": "会话粘性（默认，ai-hub-launch）",
-                        "description": "新会话分给在用会话最少的席位，再按席位顺序；会话内固定不换号，剩余额度低于 10% 的席位不再分配新会话。",
+                        "description": "新会话优先分给在用会话最少且剩余额度更高的席位（再按席位顺序）；会话内固定不换号，剩余额度低于 10% 的席位不再分配新会话。",
                         "group": "antigravity",
                     },
                     {
@@ -848,6 +866,12 @@ class AntigravityAdapter(PlatformAdapter):
             self.store.record_audit("antigravity", f"使用 {prof['name']} 打开 Antigravity 终端", account=prof["name"])
             return {"ok": True, "message": f"已使用 {prof['name']} 的独立隔离环境启动 Antigravity 终端。"}
 
+        if action == "open_desktop_app":
+            self._launch_desktop_app_for_profile(prof)
+            self.store.record_audit("antigravity", f"使用 {prof['name']} 启动 Antigravity 桌面端", account=prof["name"])
+            scope = "本机主账号环境" if prof.get("mode") == "default" else "独立隔离环境（不与主账号串号）"
+            return {"ok": True, "message": f"已为 {prof['name']} 启动 Antigravity 桌面端（{scope}）。"}
+
         if action == "remove":
             if prof.get("builtin"):
                 raise AdapterError("本机个人主账号不可移除，如需暂停可选择停用。")
@@ -924,6 +948,47 @@ class AntigravityAdapter(PlatformAdapter):
             )
             self.store.record_audit("antigravity", f"通过 {cmd_name} 启动 Antigravity 调度终端")
             return {"ok": True, "message": f"已通过 {cmd_name} 按当前调度策略启动 Antigravity 终端。"}
+
+        if action == "launch_desktop_app":
+            strategy = str(payload.get("strategy") or "").strip() or None
+            account_id = str(payload.get("account_id") or "").strip() or None
+            pick_res = _sched_http(
+                "POST",
+                "/api/pick",
+                {"strategy": strategy, "account_id": account_id},
+                port=AGY_SCHED_PORT,
+                timeout=2.0,
+            )
+            picked: dict[str, Any] | None = None
+            reason = ""
+            if pick_res and pick_res[0] == 200 and pick_res[1].get("ok"):
+                picked = pick_res[1].get("account")
+                reason = str(pick_res[1].get("reason") or "")
+            else:
+                from ..agy_scheduler import AgySchedulerEngine
+
+                snap = self.get_snapshot(force_refresh=False)
+                eng = AgySchedulerEngine(self.store)
+                eng.sync_accounts(snap.get("accounts") or [])
+                local_pick = eng.pick_seat(strategy=strategy, account_id=account_id)
+                if not local_pick.get("ok"):
+                    raise AdapterError(str(local_pick.get("error") or "没有可用的 Antigravity 席位可启动桌面端"))
+                picked = local_pick.get("account")
+                reason = str(local_pick.get("reason") or "")
+
+            if not isinstance(picked, dict) or not picked.get("id"):
+                raise AdapterError("未能选出可用的 Antigravity 席位。")
+            reg = self._load_registry()
+            prof = self._find_profile(reg, str(picked["id"]))
+            self._launch_desktop_app_for_profile(prof)
+            self.store.record_audit(
+                "antigravity",
+                f"按调度策略使用 {prof['name']} 启动 Antigravity 桌面端",
+                detail=reason,
+                account=prof["name"],
+            )
+            suffix = f"（{reason}）" if reason else ""
+            return {"ok": True, "message": f"已按当前策略为 {prof['name']} 启动 Antigravity 桌面端{suffix}。"}
 
         raise AdapterError(f"不支持的 Antigravity 平台操作：{action}")
 

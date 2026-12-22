@@ -5,7 +5,7 @@ Architecture parallels Claude Unlimited (`cu`, :4317) and GCAM Codex-LB (`gu`/`g
 - Tracks live active sessions (PIDs & concurrency per account), last_used_at, and cooldowns.
 - Supports 5 real strategies:
     0. session_sticky     : (default) each new session goes to the seat with the fewest live leases,
-                            then slot order; seats under 10% remaining are never picked
+                            then highest remaining quota, then slot order; seats under 10% remaining are never picked
     1. concurrent_balance : spread concurrent terminals/agents evenly (like CU distribute / gud)
     2. sticky_priority    : stay on top-priority healthy seat until low quota, then failover
     3. weekly_headroom    : pick highest remaining weekly quota seat
@@ -47,6 +47,7 @@ STICKY_MIN_REMAINING = 10.0
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 PROFILE_RUNNER = PROJECT_ROOT / "scripts/agy-profile.sh"
+DESKTOP_APP_RUNNER = PROJECT_ROOT / "scripts/agy-app.sh"
 
 
 AGY_DISPATCHER = Path.home() / ".local/bin/agy"
@@ -251,6 +252,162 @@ class AgySchedulerEngine:
             counts[aid] = counts.get(aid, 0) + 1
         return counts
 
+    def _select_candidate_locked(
+        self,
+        *,
+        strategy: str | None = None,
+        model: str | None = None,
+        account_id: str | None = None,
+        advance_rr: bool = True,
+    ) -> dict[str, Any]:
+        reg, all_cands = self._build_candidates_locked()
+        eff_strategy = strategy if strategy in VALID_STRATEGIES else str(reg.get("strategy") or DEFAULT_STRATEGY)
+        if eff_strategy not in VALID_STRATEGIES:
+            eff_strategy = DEFAULT_STRATEGY
+        now = time.time()
+        counts = self._active_counts_locked()
+        candidates: int | None = None
+
+        if account_id:
+            picked = next((c for c in all_cands if c["id"] == account_id), None)
+            if not picked:
+                return {"ok": False, "error": f"未找到指定的 Antigravity 账号：{account_id}"}
+            reason = "手动指定账号"
+        elif eff_strategy == "manual_current":
+            cur_id = str(reg.get("current_id") or "personal")
+            picked = next((c for c in all_cands if c["id"] == cur_id), None)
+            if not picked:
+                return {"ok": False, "error": "当前未设置可用的 Antigravity 账号"}
+            if picked["status"] not in ("available", "warning"):
+                return {"ok": False, "error": f"当前账号 {picked['name']} 不可用（{picked['status']}），且固定单号模式禁止自动换号"}
+            reason = "固定单号模式"
+        else:
+            eligible = [
+                c
+                for c in all_cands
+                if c["enabled"]
+                and c["in_scheduler"]
+                and c["status"] in ("available", "warning")
+                and self._cooldowns.get(c["id"], 0.0) <= now
+                and model_supported_by_account(model, c)
+            ]
+            if not eligible:
+                if model:
+                    return {
+                        "ok": False,
+                        "error": f"没有支持模型 {model} 的可用 Antigravity 账号（企业试用席位当前仅支持 Hydrogen）",
+                    }
+                return {"ok": False, "error": "当前没有已登录且可用的 Antigravity 账号参与调度"}
+
+            if eff_strategy == "session_sticky":
+                pool = [
+                    c
+                    for c in eligible
+                    if (c["weekly_remaining"] is None or c["weekly_remaining"] >= STICKY_MIN_REMAINING)
+                    and (c["five_remaining"] is None or c["five_remaining"] >= STICKY_MIN_REMAINING)
+                ]
+                if not pool:
+                    return {"ok": False, "error": "可用 Antigravity 席位剩余额度都低于 10%，暂不分配新会话"}
+                pool.sort(
+                    key=lambda c: (
+                        counts.get(c["id"], 0),
+                        -(c["weekly_remaining"] if c["weekly_remaining"] is not None else 50.0),
+                        -(c["five_remaining"] if c["five_remaining"] is not None else 50.0),
+                        c["slot"],
+                    )
+                )
+                picked = pool[0]
+                candidates = len(pool)
+                wk_txt = f"，周剩 {picked['weekly_remaining']:.0f}%" if picked["weekly_remaining"] is not None else ""
+                reason = f"会话粘性（在用会话 {counts.get(picked['id'], 0)}{wk_txt}，可用席位 {candidates}）"
+            elif eff_strategy == "concurrent_balance":
+                n = len(eligible)
+                cursor = self._rr_cursor % n
+                ordered = sorted(
+                    enumerate(eligible),
+                    key=lambda pair: (
+                        counts.get(pair[1]["id"], 0),
+                        -(pair[1]["weekly_remaining"] if pair[1]["weekly_remaining"] is not None else 80.0),
+                        (pair[0] - cursor) % n,
+                    ),
+                )
+                idx_chosen, picked = ordered[0]
+                if advance_rr:
+                    self._rr_cursor = (idx_chosen + 1) % n
+                reason = f"并发负载均衡（当前并发 {counts.get(picked['id'], 0)}）"
+            elif eff_strategy == "weekly_headroom":
+                eligible.sort(
+                    key=lambda c: (
+                        -(c["weekly_remaining"] if c["weekly_remaining"] is not None else 80.0),
+                        counts.get(c["id"], 0),
+                        c["slot"],
+                    )
+                )
+                picked = eligible[0]
+                wk_txt = f"{picked['weekly_remaining']:.0f}%" if picked["weekly_remaining"] is not None else "未知"
+                reason = f"周剩余额度优先（周剩 {wk_txt}）"
+            else:  # sticky_priority
+                cur_id = str(reg.get("current_id") or "")
+                above_thresh = [
+                    c
+                    for c in eligible
+                    if (c["weekly_remaining"] is None or c["weekly_remaining"] >= STICKY_MIN_REMAINING)
+                    and (c["five_remaining"] is None or c["five_remaining"] >= STICKY_MIN_REMAINING)
+                ]
+                pool = above_thresh or eligible
+                pool.sort(
+                    key=lambda c: (
+                        0 if c["id"] == cur_id else 1,
+                        -(c["weekly_remaining"] if c["weekly_remaining"] is not None else 50.0),
+                        c["slot"],
+                    )
+                )
+                picked = pool[0]
+                reason = "优先级粘性轮换"
+
+        return {
+            "ok": True,
+            "picked": picked,
+            "strategy": eff_strategy,
+            "reason": reason,
+            "candidates": candidates,
+        }
+
+    def pick_seat(
+        self,
+        *,
+        strategy: str | None = None,
+        model: str | None = None,
+        account_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Select the best Antigravity seat without holding a CLI lease (for Desktop APP launch / inspection)."""
+        with self._lock:
+            self._prune_leases_locked()
+            sel = self._select_candidate_locked(
+                strategy=strategy,
+                model=model,
+                account_id=account_id,
+                advance_rr=False,
+            )
+            if not sel.get("ok"):
+                return sel
+            picked = sel["picked"]
+            return {
+                "ok": True,
+                "strategy": sel["strategy"],
+                "reason": sel["reason"],
+                "candidates": sel["candidates"],
+                "account": {
+                    "id": picked["id"],
+                    "name": picked["name"],
+                    "email": picked["email"],
+                    "mode": picked["mode"],
+                    "home_dir": picked["home_dir"],
+                    "weekly_remaining": picked["weekly_remaining"],
+                    "five_remaining": picked["five_remaining"],
+                },
+            }
+
     def lease(
         self,
         *,
@@ -263,96 +420,19 @@ class AgySchedulerEngine:
     ) -> dict[str, Any]:
         with self._lock:
             self._prune_leases_locked()
-            reg, all_cands = self._build_candidates_locked()
-            eff_strategy = strategy if strategy in VALID_STRATEGIES else str(reg.get("strategy") or DEFAULT_STRATEGY)
-            if eff_strategy not in VALID_STRATEGIES:
-                eff_strategy = DEFAULT_STRATEGY
+            sel = self._select_candidate_locked(
+                strategy=strategy,
+                model=model,
+                account_id=account_id,
+                advance_rr=True,
+            )
+            if not sel.get("ok"):
+                return sel
+            picked = sel["picked"]
+            eff_strategy = sel["strategy"]
+            reason = sel["reason"]
+            candidates = sel["candidates"]
             now = time.time()
-            counts = self._active_counts_locked()
-            candidates: int | None = None
-
-            if account_id:
-                picked = next((c for c in all_cands if c["id"] == account_id), None)
-                if not picked:
-                    return {"ok": False, "error": f"未找到指定的 Antigravity 账号：{account_id}"}
-                reason = "手动指定账号"
-            else:
-                if eff_strategy == "manual_current":
-                    cur_id = str(reg.get("current_id") or "personal")
-                    picked = next((c for c in all_cands if c["id"] == cur_id), None)
-                    if not picked:
-                        return {"ok": False, "error": "当前未设置可用的 Antigravity 账号"}
-                    if picked["status"] not in ("available", "warning"):
-                        return {"ok": False, "error": f"当前账号 {picked['name']} 不可用（{picked['status']}），且固定单号模式禁止自动换号"}
-                    reason = "固定单号模式"
-                else:
-                    eligible = [
-                        c
-                        for c in all_cands
-                        if c["enabled"]
-                        and c["in_scheduler"]
-                        and c["status"] in ("available", "warning")
-                        and self._cooldowns.get(c["id"], 0.0) <= now
-                        and model_supported_by_account(model, c)
-                    ]
-                    if not eligible:
-                        if model:
-                            return {
-                                "ok": False,
-                                "error": f"没有支持模型 {model} 的可用 Antigravity 账号（企业试用席位当前仅支持 Hydrogen）",
-                            }
-                        return {"ok": False, "error": "当前没有已登录且可用的 Antigravity 账号参与调度"}
-
-                    if eff_strategy == "session_sticky":
-                        pool = [
-                            c
-                            for c in eligible
-                            if (c["weekly_remaining"] is None or c["weekly_remaining"] >= STICKY_MIN_REMAINING)
-                            and (c["five_remaining"] is None or c["five_remaining"] >= STICKY_MIN_REMAINING)
-                        ]
-                        if not pool:
-                            return {"ok": False, "error": "可用 Antigravity 席位剩余额度都低于 10%，暂不分配新会话"}
-                        pool.sort(key=lambda c: (counts.get(c["id"], 0), c["slot"]))
-                        picked = pool[0]
-                        candidates = len(pool)
-                        reason = f"会话粘性（在用会话 {counts.get(picked['id'], 0)}，可用席位 {candidates}）"
-                    elif eff_strategy == "concurrent_balance":
-                        n = len(eligible)
-                        cursor = self._rr_cursor % n
-                        ordered = sorted(
-                            enumerate(eligible),
-                            key=lambda pair: (
-                                counts.get(pair[1]["id"], 0),
-                                -(pair[1]["weekly_remaining"] if pair[1]["weekly_remaining"] is not None else 80.0),
-                                (pair[0] - cursor) % n,
-                            ),
-                        )
-                        idx_chosen, picked = ordered[0]
-                        self._rr_cursor = (idx_chosen + 1) % n
-                        reason = f"并发负载均衡（当前并发 {counts.get(picked['id'], 0)}）"
-                    elif eff_strategy == "weekly_headroom":
-                        eligible.sort(
-                            key=lambda c: (
-                                -(c["weekly_remaining"] if c["weekly_remaining"] is not None else 80.0),
-                                counts.get(c["id"], 0),
-                                c["slot"],
-                            )
-                        )
-                        picked = eligible[0]
-                        wk_txt = f"{picked['weekly_remaining']:.0f}%" if picked["weekly_remaining"] is not None else "未知"
-                        reason = f"周剩余额度优先（周剩 {wk_txt}）"
-                    else:  # sticky_priority
-                        cur_id = str(reg.get("current_id") or "")
-                        above_thresh = [
-                            c
-                            for c in eligible
-                            if (c["weekly_remaining"] is None or c["weekly_remaining"] >= STICKY_MIN_REMAINING)
-                            and (c["five_remaining"] is None or c["five_remaining"] >= STICKY_MIN_REMAINING)
-                        ]
-                        pool = above_thresh or eligible
-                        pool.sort(key=lambda c: (0 if c["id"] == cur_id else 1, c["slot"]))
-                        picked = pool[0]
-                        reason = "优先级粘性轮换"
 
             lease_id = secrets.token_hex(8)
             now_iso = datetime.now(timezone.utc).isoformat()
@@ -531,6 +611,15 @@ class AgySchedulerHandler(BaseHTTPRequestHandler):
             self._send_json(200 if res.get("ok") else 409, res)
             return
 
+        if path == "/api/pick":
+            res = self.server.engine.pick_seat(
+                strategy=body.get("strategy"),
+                model=body.get("model"),
+                account_id=body.get("account_id"),
+            )
+            self._send_json(200 if res.get("ok") else 409, res)
+            return
+
         if path == "/api/release":
             res = self.server.engine.release(
                 str(body.get("lease_id") or ""),
@@ -688,6 +777,68 @@ def run_daemon(port: int = AGY_SCHED_PORT) -> int:
     return 0
 
 
+def _run_desktop_app_cli(args: list[str]) -> int:
+    strategy: str | None = None
+    account_id: str | None = None
+    dry_run = False
+    app_args: list[str] = []
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--":
+            app_args.extend(args[i + 1 :])
+            break
+        if a == "--dry-run":
+            dry_run = True
+            i += 1
+            continue
+        if a == "--strategy" and i + 1 < len(args):
+            strategy = args[i + 1]
+            i += 2
+            continue
+        if a == "--account" and i + 1 < len(args):
+            account_id = args[i + 1]
+            i += 2
+            continue
+        if not a.startswith("-") and account_id is None and not app_args:
+            account_id = a
+            i += 1
+            continue
+        app_args.append(a)
+        i += 1
+
+    if _http_json("GET", "/api/status") is None and not _start_daemon_once():
+        print(
+            "[AGU-APP] Antigravity 调度服务（127.0.0.1:4319）不可用，拉起一次仍失败，已停止启动。",
+            file=sys.stderr,
+        )
+        return EX_UNAVAILABLE
+
+    res = _http_json(
+        "POST",
+        "/api/pick",
+        {"strategy": strategy, "account_id": account_id},
+    )
+    if res is None:
+        print("[AGU-APP] 调度服务无响应，已停止启动。", file=sys.stderr)
+        return EX_UNAVAILABLE
+    code, data = res
+    if code != 200 or not data.get("ok"):
+        print(f"[AGU-APP] 席位选择失败：{data.get('error', f'HTTP {code}')}", file=sys.stderr)
+        return EX_TEMPFAIL
+
+    acc = data["account"]
+    reason = data.get("reason", "")
+    mode = "default" if acc.get("mode") == "default" else str(acc.get("home_dir") or "")
+    print(
+        f"[AGU-APP] 桌面端席位: {acc['name']} ({acc['id']}) · {reason} · 目录: {mode}",
+        file=sys.stderr,
+    )
+    if dry_run:
+        return 0
+    return subprocess.call([str(DESKTOP_APP_RUNNER), mode, *app_args])
+
+
 def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     if args and args[0] == "serve":
@@ -697,6 +848,8 @@ def main(argv: list[str] | None = None) -> int:
         return run_daemon(port=port)
     if args and args[0] == "run":
         return _run_dispatched_cli(args[1:])
+    if args and args[0] == "app":
+        return _run_desktop_app_cli(args[1:])
     if args and args[0] == "status":
         res = _http_json("GET", "/api/status")
         if res is None:

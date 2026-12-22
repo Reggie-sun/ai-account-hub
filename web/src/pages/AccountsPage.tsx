@@ -3,6 +3,7 @@ import {
   ExternalLink,
   Globe,
   KeyRound,
+  Monitor,
   MoreHorizontal,
   Pause,
   Play,
@@ -310,6 +311,15 @@ export function AccountsPage({
               >
                 <ExternalLink size={12.5} aria-hidden="true" />
                 IP 面板
+              </button>
+              <button
+                type="button"
+                onClick={() => onPlatformAction('launch_desktop_app')}
+                className="hub-btn-ghost h-7 px-2 text-[12px]"
+                title="按当前调度策略自动选席位并启动隔离 Antigravity 桌面端"
+              >
+                <Monitor size={12.5} aria-hidden="true" />
+                启动桌面 APP
               </button>
               <button
                 type="button"
@@ -657,6 +667,21 @@ export function AccountsPage({
                               <Terminal size={13} aria-hidden="true" />
                               用此账号打开终端
                             </button>
+                            {acc.capabilities.open_desktop_app && (
+                              <button
+                                type="button"
+                                role="menuitem"
+                                onClick={() => {
+                                  setOpenMenuId(null);
+                                  onAccountAction(acc, 'open_desktop_app');
+                                }}
+                                className="flex w-full items-center gap-2 rounded-[6px] px-2.5 py-1.5 text-[12.5px] hover:bg-[var(--bg-hover)]"
+                                style={{ color: 'var(--text-primary)' }}
+                              >
+                                <Monitor size={13} aria-hidden="true" />
+                                用此账号启动桌面 APP
+                              </button>
+                            )}
                             <button
                               type="button"
                               role="menuitem"

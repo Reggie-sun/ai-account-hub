@@ -148,18 +148,103 @@ class TestAgyScheduler(unittest.TestCase):
         first = self.engine.lease(strategy="session_sticky", pid=None)
         second = self.engine.lease(strategy="session_sticky", pid=None)
         self.assertTrue(first["ok"] and second["ok"])
-        self.assertEqual(first["account"]["id"], "personal")  # slot order on a tie
-        self.assertEqual(second["account"]["id"], "agy-main")  # fewest live leases first
+        # Fewest live leases first, then highest remaining weekly quota (agy01/agy02 at 100% > agy-main 96% > personal 58%)
+        self.assertEqual(first["account"]["id"], "agy01")
+        self.assertEqual(second["account"]["id"], "agy02")
         self.assertEqual(first["candidates"], 4)
 
         accounts = list(self.engine._accounts_cache.values())
         for acc in accounts:
-            if acc["id"] == "agy01":
+            if acc["id"] == "agy-main":
                 acc["weekly"] = {"remaining_percent": 5.0, "known": True}
         self.engine.sync_accounts(accounts)
         third = self.engine.lease(strategy="session_sticky", pid=None)
-        self.assertEqual(third["account"]["id"], "agy02")  # agy01 is under 10% and skipped
+        self.assertEqual(third["account"]["id"], "personal")  # agy-main is under 10% and skipped
         self.assertEqual(third["candidates"], 3)
+
+    def test_session_sticky_prefers_newer_higher_quota_personal_seat_for_neon(self) -> None:
+        reg = self.adapter._load_registry()
+        reg["profiles"].append(
+            {
+                "id": "agy07",
+                "slot": 7,
+                "name": "agy07",
+                "email": "fresh@example.com",
+                "plan": "Google Personal",
+                "mode": "isolated",
+                "home_dir": str(Path(self._tmp.name) / "agy07"),
+                "builtin": False,
+                "enabled": True,
+                "in_scheduler": True,
+            }
+        )
+        self.adapter._save_registry(reg)
+        accounts = list(self.engine._accounts_cache.values())
+        accounts.append(
+            {
+                "id": "agy07",
+                "name": "agy07",
+                "email": "fresh@example.com",
+                "plan": "Google Personal",
+                "status": "available",
+                "weekly": {"remaining_percent": 100.0, "known": True},
+                "five_hour": {"remaining_percent": 100.0, "known": True},
+                "scoped_windows": [{"label": "Claude / GPT 周", "remaining_percent": 100.0}],
+                "meta": {"mode": "isolated", "models_desc": "Gemini 4 Neon, Gemini 4 Carbon, Gemini 4 Hydrogen"},
+            }
+        )
+        self.engine.sync_accounts(accounts)
+
+        first = self.engine.lease(strategy="session_sticky", model="gemini-4-neon-high", pid=None)
+        second = self.engine.lease(strategy="session_sticky", model="gemini-4-neon-high", pid=None)
+        self.assertTrue(first["ok"] and second["ok"])
+        self.assertEqual(first["account"]["id"], "agy07")
+        self.assertEqual(second["account"]["id"], "personal")
+
+    def test_pick_seat_and_desktop_app_cli_do_not_hold_lease(self) -> None:
+        picked = self.engine.pick_seat(strategy="session_sticky")
+        self.assertTrue(picked["ok"])
+        self.assertEqual(picked["account"]["id"], "agy01")
+        self.assertEqual(self.engine.status()["concurrency"], 0)
+
+        err = io.StringIO()
+        with (
+            patch.object(agy_scheduler, "_http_json", side_effect=[(200, {"status": "ok"}), (200, picked)]),
+            patch.object(agy_scheduler.subprocess, "call", return_value=0) as call_mock,
+            redirect_stderr(err),
+        ):
+            rc = agy_scheduler.main(["app"])
+        self.assertEqual(rc, 0)
+        call_mock.assert_called_once()
+        called_cmd = call_mock.call_args[0][0]
+        self.assertEqual(called_cmd[0], str(agy_scheduler.DESKTOP_APP_RUNNER))
+        self.assertEqual(called_cmd[1], picked["account"]["home_dir"])
+        self.assertIn("agy01", err.getvalue())
+
+    def test_adapter_open_and_launch_desktop_app(self) -> None:
+        fake_ok = unittest.mock.MagicMock(returncode=0, stdout="", stderr="")
+        with patch("hub.adapters.antigravity.subprocess.run", return_value=fake_ok) as run_mock:
+            res_acc = self.adapter.account_action("agy01", "open_desktop_app")
+        self.assertTrue(res_acc["ok"])
+        self.assertIn("agy01", res_acc["message"])
+        self.assertIn("agy-app.sh", run_mock.call_args[0][0][0])
+
+        picked_payload = (
+            200,
+            {
+                "ok": True,
+                "reason": "会话粘性（周剩 100%）",
+                "account": {"id": "agy02", "name": "agy02", "mode": "isolated", "home_dir": str(Path(self._tmp.name) / "agy02")},
+            },
+        )
+        with (
+            patch("hub.adapters.antigravity._sched_http", return_value=picked_payload),
+            patch("hub.adapters.antigravity.subprocess.run", return_value=fake_ok) as run_mock2,
+        ):
+            res_plat = self.adapter.platform_action("launch_desktop_app")
+        self.assertTrue(res_plat["ok"])
+        self.assertIn("agy02", res_plat["message"])
+        self.assertEqual(run_mock2.call_args[0][0][1], str(Path(self._tmp.name) / "agy02"))
 
     def test_session_sticky_single_seat_takes_every_lease(self) -> None:
         accounts = list(self.engine._accounts_cache.values())

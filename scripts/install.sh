@@ -50,6 +50,15 @@ exec /usr/bin/python3 -m hub.agy_scheduler run --strategy concurrent_balance "\$
 EOF
 chmod 0755 "$BIN_DIR/agud"
 
+cat > "$BIN_DIR/agu-app" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+export PATH="$HOME/.local/bin:$HOME/.nvm/versions/node/v22.21.0/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+export PYTHONPATH="$PROJECT_DIR\${PYTHONPATH:+:\$PYTHONPATH}"
+exec /usr/bin/python3 -m hub.agy_scheduler app "\$@"
+EOF
+chmod 0755 "$BIN_DIR/agu-app"
+
 # Install icons
 cp "$PROJECT_DIR/assets/ai-account-hub-48.png" "$ICON_BASE/48x48/apps/ai-account-hub.png"
 cp "$PROJECT_DIR/assets/ai-account-hub-64.png" "$ICON_BASE/64x64/apps/ai-account-hub.png"
@@ -75,6 +84,23 @@ StartupNotify=true
 StartupWMClass=io.aurelis.AccountHub
 EOF
 chmod 0644 "$APP_DIR/ai-account-hub.desktop"
+
+AGY_APP_ICON="$(ls -1d "$HOME"/.local/opt/antigravity-app-*/antigravity.png 2>/dev/null | sort -V | tail -n 1 || echo "ai-account-hub")"
+cat > "$APP_DIR/antigravity-hub.desktop" <<EOF
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Google Antigravity（账号中枢调度）
+Name[en]=Google Antigravity (Account Hub)
+GenericName=多账号调度 Antigravity 桌面端
+Comment=按 AI 账号中枢当前策略自动挑选最高额度席位启动独立隔离 Antigravity 桌面端
+Exec=$BIN_DIR/agu-app
+Icon=$AGY_APP_ICON
+Terminal=false
+Categories=Development;
+StartupNotify=true
+EOF
+chmod 0644 "$APP_DIR/antigravity-hub.desktop"
 
 if command -v gtk-update-icon-cache >/dev/null 2>&1; then
   gtk-update-icon-cache -f -t "$ICON_BASE" >/dev/null 2>&1 || true

@@ -716,6 +716,16 @@ def agy_passthrough_reason(args: list[str], env: dict[str, str]) -> str | None:
     return None
 
 
+def agy_configured_strategy(registry: Path | None = None) -> str:
+    """Read the active Antigravity strategy saved by AI Account Hub (default session_sticky)."""
+    try:
+        data = json.loads(Path(registry or AGY_REGISTRY).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return AGY_STRATEGY
+    raw = str(data.get("strategy") or "").strip() if isinstance(data, dict) else ""
+    return raw or AGY_STRATEGY
+
+
 def plan_antigravity(args: list[str], env: dict[str, str], *, dry_run: bool) -> dict:
     notice = agy_dispatcher_notice()
     passthrough = agy_passthrough_reason(args, env)
@@ -755,12 +765,13 @@ def plan_antigravity(args: list[str], env: dict[str, str], *, dry_run: bool) -> 
             "notice": notice,
             "scheduler_args": ["run", "--account", seat, "--", *args],
         }
+    strategy = agy_configured_strategy()
     return {
         "backend": f"Antigravity 调度 127.0.0.1:{AGY_SCHED_PORT}（{state}）",
         "config_dir": "由调度分配的席位目录决定",
-        "reason": "session_sticky：新会话分到在用最少的席位（再按席位顺序），剩余低于 10% 的席位不分配",
+        "reason": f"遵循账号中枢当前策略（{strategy}）：并发最少且优先高剩余额度席位，剩余低于 10% 的席位不分配",
         "notice": notice,
-        "scheduler_args": ["run", "--strategy", AGY_STRATEGY, "--", *args],
+        "scheduler_args": ["run", "--", *args],
     }
 
 

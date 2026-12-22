@@ -5,6 +5,7 @@ import {
   ExternalLink,
   Globe,
   KeyRound,
+  Monitor,
   Play,
   RefreshCw,
   Terminal,
@@ -464,14 +465,25 @@ export function OverviewPage({
             </div>
             <div className="flex flex-wrap items-center gap-2 shrink-0">
               {antigravity?.platform.status === 'active' && (
-                <button
-                  type="button"
-                  onClick={() => onPlatformAction('antigravity', 'launch_terminal', { concurrent: true })}
-                  className="hub-btn-ghost"
-                >
-                  <Terminal size={13.5} aria-hidden="true" />
-                  并发启动 AGY
-                </button>
+                <>
+                  <button
+                    type="button"
+                    onClick={() => onPlatformAction('antigravity', 'launch_desktop_app')}
+                    className="hub-btn-ghost"
+                    title="按当前策略自动挑选最高额度席位并启动隔离 Antigravity 桌面端"
+                  >
+                    <Monitor size={13.5} aria-hidden="true" />
+                    启动桌面 APP
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onPlatformAction('antigravity', 'launch_terminal', { concurrent: true })}
+                    className="hub-btn-ghost"
+                  >
+                    <Terminal size={13.5} aria-hidden="true" />
+                    并发启动 AGY
+                  </button>
+                </>
               )}
               <button
                 type="button"
