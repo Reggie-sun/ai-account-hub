@@ -564,6 +564,15 @@ export function AccountsPage({
                           {acc.active_sessions} 个活跃会话
                         </div>
                       )}
+                      {acc.error_reason && (acc.status === 'unknown' || acc.status === 'expired' || (acc.status === 'logged_out' && acc.status_label !== '待登录授权')) && (
+                        <div
+                          className="mt-1 max-w-[230px] truncate text-[11.5px]"
+                          style={{ color: acc.status === 'expired' ? 'var(--status-err)' : 'var(--status-warn)' }}
+                          title={acc.error_reason}
+                        >
+                          {acc.error_reason}
+                        </div>
+                      )}
                     </td>
 
                     {/* 操作 */}

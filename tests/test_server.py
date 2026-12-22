@@ -158,6 +158,36 @@ class TestHubServer(unittest.TestCase):
         self.assertEqual(len(ext_svcs), 1)
         self.assertTrue(ext_svcs[0]["running"])
 
+    def test_session_token_persists_across_server_restarts(self) -> None:
+        s1 = HubHTTPServer(("127.0.0.1", 0), self.controller)
+        tok1 = s1.token
+        s1.server_close()
+
+        token_file = self.store.data_dir / "session_token"
+        self.assertTrue(token_file.is_file())
+        self.assertEqual(token_file.stat().st_mode & 0o777, 0o600)
+
+        s2 = HubHTTPServer(("127.0.0.1", 0), self.controller)
+        t2 = threading.Thread(target=s2.serve_forever, daemon=True)
+        t2.start()
+        try:
+            self.assertEqual(s2.token, tok1)
+            port2 = s2.server_address[1]
+            conn = http.client.HTTPConnection("127.0.0.1", port2, timeout=5)
+            conn.request(
+                "POST",
+                "/api/refresh",
+                body=b"{}",
+                headers={"Host": f"127.0.0.1:{port2}", "X-Hub-Token": tok1, "Content-Type": "application/json"},
+            )
+            resp = conn.getresponse()
+            resp.read()
+            conn.close()
+            self.assertEqual(resp.status, 200)
+        finally:
+            s2.shutdown()
+            s2.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

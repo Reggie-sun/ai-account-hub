@@ -7,8 +7,10 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import mimetypes
+import os
 from pathlib import Path
 import queue
+import re
 import secrets
 import threading
 import time
@@ -362,6 +364,34 @@ class HubController:
         return {"ok": True, "settings": settings, "autostart": get_autostart_status(), "snapshot": fresh}
 
 
+def _load_or_create_session_token(data_dir: Path) -> str:
+    """Persist a 0600 loopback CSRF token so service restarts don't break open WebViews."""
+    token_path = data_dir / "session_token"
+    try:
+        if token_path.is_file():
+            existing = token_path.read_text(encoding="utf-8").strip()
+            if re.fullmatch(r"[A-Za-z0-9_-]{24,128}", existing):
+                try:
+                    os.chmod(token_path, 0o600)
+                except OSError:
+                    pass
+                return existing
+    except OSError:
+        pass
+
+    fresh = secrets.token_urlsafe(32)
+    try:
+        data_dir.mkdir(parents=True, exist_ok=True)
+        tmp = token_path.with_suffix(".tmp")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(fresh + "\n")
+        tmp.replace(token_path)
+    except OSError:
+        pass
+    return fresh
+
+
 class HubHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
@@ -380,7 +410,7 @@ class HubHTTPServer(ThreadingHTTPServer):
             raise ValueError(f"安全限制：仅允许绑定本机回环地址，拒绝 {host!r}")
         self.controller = controller
         self.static_dir = Path(static_dir or WEB_DIST_DIR)
-        self.token = token or secrets.token_urlsafe(24)
+        self.token = token or _load_or_create_session_token(controller.store.data_dir)
         self.ui_callback = ui_callback
         super().__init__(server_address, HubRequestHandler)
 

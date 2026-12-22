@@ -8,7 +8,7 @@ url="${1:-}"
 [[ "$url" == https://* ]] || exit 1
 umask 077
 
-if [ -n "${AGY_LOGIN_HINT:-}" ] && [[ "$url" == https://accounts.google.com/* ]] && [[ "$url" != *login_hint=* ]]; then
+if [ -n "${AGY_LOGIN_HINT:-}" ] && [[ "$url" == https://accounts.google.com/o/oauth2/* ]] && [[ "$url" != *login_hint=* ]]; then
   hint="$(/usr/bin/python3 -c 'import sys,urllib.parse;print(urllib.parse.quote(sys.argv[1]))' "$AGY_LOGIN_HINT")"
   url="${url}&login_hint=${hint}"
 fi
@@ -26,17 +26,35 @@ desktop_env=(env
 log="$real_home/.cache/ai-account-hub-login-browser.log"
 mkdir -p "$real_home/.cache"
 
+chrome_proxy_args=()
+proxy_url="${HTTPS_PROXY:-${https_proxy:-${HTTP_PROXY:-${http_proxy:-}}}}"
+if [[ "$proxy_url" =~ ^(https?|socks5h?)://[^[:space:]]+$ ]]; then
+  chrome_proxy_args=(
+    "--proxy-server=$proxy_url"
+    "--proxy-bypass-list=localhost;127.0.0.1;[::1]"
+  )
+fi
+
 chrome="$(PATH=/usr/local/bin:/usr/bin:/bin command -v google-chrome || true)"
 if [ -z "$chrome" ]; then
   chrome="$(PATH=/usr/local/bin:/usr/bin:/bin command -v chromium || true)"
 fi
 if [ -n "$chrome" ]; then
+  if [ -n "${AGY_LOGIN_SEAT_DIR:-}" ]; then
+    # Per-seat isolated browser profile (100% separate from personal Chrome and other seats).
+    # Kept until `agy login` exits 0 so retrying after a 2FA timeout skips re-entering 2FA.
+    profile_dir="$AGY_LOGIN_SEAT_DIR/.cache/login-chrome"
+    mkdir -p -m 700 "$profile_dir"
+    setsid "${desktop_env[@]}" "$chrome" --user-data-dir="$profile_dir" --no-first-run \
+      --no-default-browser-check "${chrome_proxy_args[@]}" --new-window "$url" >"$log" 2>&1 </dev/null &
+    exit 0
+  fi
   profile_dir="$(mktemp -d "${TMPDIR:-/tmp}/agy-login-chrome.XXXXXX")" || exit 1
   # setsid: closing the login terminal must not kill the window mid sign-in.
   # The throwaway profile is deleted once the window is closed.
   setsid /bin/bash -c 'dir="$1"; shift; "$@"; rm -rf -- "$dir"' _ "$profile_dir" \
     "${desktop_env[@]}" "$chrome" --user-data-dir="$profile_dir" --no-first-run \
-    --no-default-browser-check --incognito --new-window "$url" >"$log" 2>&1 </dev/null &
+    --no-default-browser-check --incognito "${chrome_proxy_args[@]}" --new-window "$url" >"$log" 2>&1 </dev/null &
   exit 0
 fi
 

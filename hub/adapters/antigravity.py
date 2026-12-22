@@ -278,6 +278,72 @@ class AntigravityAdapter(PlatformAdapter):
         actual = str(signed_email or "").strip().lower()
         return bool(expected and actual and expected != actual)
 
+    @staticmethod
+    def _pid_alive(pid: Any) -> bool:
+        try:
+            num = int(pid)
+        except (TypeError, ValueError):
+            return False
+        if num <= 1:
+            return False
+        try:
+            os.kill(num, 0)
+            return True
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        except OSError:
+            return False
+
+    def _read_last_login_state(self, prof: dict[str, Any]) -> tuple[str, str] | None:
+        if prof.get("mode") != "isolated":
+            return None
+        home_dir = prof.get("home_dir")
+        if not home_dir:
+            return None
+        result_path = Path(str(home_dir)) / "last-login.json"
+        if not result_path.is_file():
+            return None
+        try:
+            data = json.loads(result_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return None
+        if not isinstance(data, dict):
+            return None
+        if data.get("in_progress") is True:
+            if self._pid_alive(data.get("pid")):
+                return (
+                    "正在登录中",
+                    "登录终端已打开，请在浏览器完成 Google 授权并留意终端提示（如需选择计划编号或等待凭据写入）。",
+                )
+            return (
+                "登录未完成",
+                "上次登录终端在凭据写入前被提前关闭，请点击「重新授权」并等待终端显示退出码 0。",
+            )
+        if data.get("ok") is not False:
+            return None
+        rc = data.get("exit_code")
+        raw_summary = str(data.get("summary") or "")
+        verify_url = str(data.get("verify_url") or "").strip()
+        if "account verification is required" in raw_summary.lower() or verify_url:
+            return (
+                "需验证 Google 账号",
+                "该 Google 账号首次开通个人 Antigravity 套餐，需先完成 Google 账号验证（手机号/身份核验）。点击「重新授权」将自动在隔离浏览器打开验证页，完成后回终端按回车即可保存。",
+            )
+        summary = sanitize_text(raw_summary, 200)
+        if data.get("interrupted") is True:
+            detail = f"（停在：{summary}）" if summary else ""
+            return (
+                "登录未完成",
+                f"上次登录终端被提前关闭{detail}，凭据未写入。请点击「重新授权」并等待终端完成。",
+            )
+        if summary:
+            return ("登录未完成", f"上次登录未完成（退出码 {rc}）：{summary}。请处理后点击「重新授权」。")
+        if rc is not None:
+            return ("登录未完成", f"上次登录未完成（退出码 {rc}），凭据未写入。请点击「重新授权」并查看终端输出。")
+        return None
+
     def _has_isolated_state(self, prof: dict[str, Any]) -> bool:
         if prof.get("mode") == "default":
             return AGY_BIN.is_file() or shutil.which("agy", path=enriched_env()["PATH"]) is not None
@@ -285,10 +351,14 @@ class AntigravityAdapter(PlatformAdapter):
         if not home_dir:
             return False
         base = Path(home_dir) / ".gemini"
-        return (
+        if (
             (base / "antigravity-cli" / "antigravity-oauth-token-unified").is_file()
+            or (base / "antigravity-cli" / "antigravity-oauth-token").is_file()
+            or (base / "jetski-standalone-oauth-token-unified").is_file()
             or (base / "antigravity-unified-session").is_file()
-        )
+        ):
+            return True
+        return False
 
     def _probe_profile(self, prof: dict[str, Any], *, force: bool = False) -> dict[str, Any]:
         pid = str(prof["id"])
@@ -427,12 +497,19 @@ class AntigravityAdapter(PlatformAdapter):
         current_name: str | None = None
         recommended_name: str | None = None
         best_weekly = -1.0
+        registry_dirty = False
 
         for prof in profiles:
             pid = str(prof["id"])
             pr = probed_map.get(pid) or {}
             signed_in = bool(pr.get("signed_in"))
-            email = pr.get("signed_in_email") or prof.get("email") or ""
+            signed_in_email = str(pr.get("signed_in_email") or "").strip()
+            if signed_in and signed_in_email and not str(prof.get("email") or "").strip():
+                prof["email"] = signed_in_email
+                if signed_in_email.lower().endswith("@gmail.com") and prof.get("plan") == "Gemini Team Standard":
+                    prof["plan"] = "Google Personal"
+                registry_dirty = True
+            email = signed_in_email or prof.get("email") or ""
             m_email = mask_email(email) if email else "未设置邮箱"
             display_email = m_email if mask_emails else (email or "未设置邮箱")
             enabled = bool(prof.get("enabled", True))
@@ -452,8 +529,12 @@ class AntigravityAdapter(PlatformAdapter):
                 error_reason = pr["error"]
             elif not signed_in:
                 status = "logged_out"
-                status_label = "待登录授权"
-                error_reason = "尚未登录或授权已失效，请点击「重新授权」完成登录。"
+                last_login_state = self._read_last_login_state(prof)
+                if last_login_state:
+                    status_label, error_reason = last_login_state
+                else:
+                    status_label = "待登录授权"
+                    error_reason = "尚未登录或授权已失效，请点击「重新授权」完成登录。"
             elif self._identity_mismatch(prof, pr.get("signed_in_email")):
                 status = "unknown"
                 status_label = "登录了错误账号"
@@ -543,6 +624,9 @@ class AntigravityAdapter(PlatformAdapter):
                 },
             )
             accounts.append(rec.to_dict(mask_emails=mask_emails))
+
+        if registry_dirty:
+            self._save_registry(reg)
 
         # Push fresh account health & quotas to the live Antigravity scheduler daemon if running
         if sched_status is not None:

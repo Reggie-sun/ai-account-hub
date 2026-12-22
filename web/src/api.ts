@@ -5,7 +5,42 @@ function readToken(): string {
   return el?.content || '';
 }
 
-async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
+function writeToken(token: string): void {
+  let el = document.querySelector<HTMLMetaElement>('meta[name="hub-token"]');
+  if (!el) {
+    el = document.createElement('meta');
+    el.name = 'hub-token';
+    document.head.appendChild(el);
+  }
+  el.content = token;
+}
+
+let tokenRefreshPromise: Promise<string | null> | null = null;
+
+async function refreshTokenFromSameOrigin(): Promise<string | null> {
+  if (tokenRefreshPromise) return tokenRefreshPromise;
+  tokenRefreshPromise = (async () => {
+    try {
+      const resp = await fetch('/', { cache: 'no-store' });
+      if (!resp.ok) return null;
+      const html = await resp.text();
+      const doc = new DOMParser().parseFromString(html, 'text/html');
+      const fresh = doc.querySelector<HTMLMetaElement>('meta[name="hub-token"]')?.content || '';
+      if (fresh) {
+        writeToken(fresh);
+        return fresh;
+      }
+      return null;
+    } catch {
+      return null;
+    } finally {
+      tokenRefreshPromise = null;
+    }
+  })();
+  return tokenRefreshPromise;
+}
+
+async function requestJson<T>(url: string, init?: RequestInit, retried = false): Promise<T> {
   const headers: Record<string, string> = {
     'X-Hub-Token': readToken(),
     ...(init?.headers as Record<string, string> | undefined),
@@ -16,6 +51,12 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   const resp = await fetch(url, { ...init, headers });
   const text = await resp.text();
   const data = text ? JSON.parse(text) : {};
+  if (resp.status === 403 && data?.error === 'invalid_token' && !retried) {
+    const fresh = await refreshTokenFromSameOrigin();
+    if (fresh) {
+      return requestJson<T>(url, init, true);
+    }
+  }
   if (!resp.ok) {
     throw new Error(data?.message || data?.error || `请求失败 (${resp.status})`);
   }

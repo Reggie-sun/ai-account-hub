@@ -336,13 +336,16 @@ def annotate_account_egress(platforms: dict[str, Any], network: dict[str, Any]) 
             ag_net = net_platforms.get("antigravity") or {}
             cli_ip = ag_net.get("cli_ip") or claude_net.get("ip")
             desktop_ip = ag_net.get("ip")
+            ag_proxy = str(ag_net.get("proxy") or "")
+            ag_port = urlparse(ag_proxy).port if ag_proxy else None
+            effective_port = ag_port or 17897
             for acc in accounts:
                 if acc.get("meta", {}).get("mode") == "default" and desktop_ip:
                     acc["egress_ip"] = desktop_ip
-                    acc["egress_label"] = f"桌面 :17988 · CLI :17897 ({cli_ip or '—'})"
+                    acc["egress_label"] = f"桌面 :{effective_port} · CLI :{effective_port} ({cli_ip or desktop_ip})"
                 else:
-                    acc["egress_ip"] = cli_ip or desktop_ip
-                    acc["egress_label"] = "独立隔离 CLI :17897" if cli_ip else None
+                    acc["egress_ip"] = desktop_ip or cli_ip
+                    acc["egress_label"] = f"独立隔离 CLI :{effective_port}" if (desktop_ip or cli_ip) else None
 
 
 def merge_probe_into_network(network: dict[str, Any], probe: dict[str, Any] | None) -> None:

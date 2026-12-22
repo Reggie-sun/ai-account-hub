@@ -52,6 +52,7 @@ class TestEgress(unittest.TestCase):
                     "secondary": {"ip": "198.51.100.25", "port": 18925},
                 },
                 "gpt": {"ip": "203.0.113.10", "auth_ip_version": "IPv6"},
+                "antigravity": {"ip": "203.0.113.10", "cli_ip": "203.0.113.10", "proxy": "http://127.0.0.1:17988"},
             }
         }
         platforms = {
@@ -63,6 +64,11 @@ class TestEgress(unittest.TestCase):
                 ]
             },
             "gpt": {"accounts": [{"id": "1", "name": "账号 42"}]},
+            "antigravity": {
+                "accounts": [
+                    {"id": "agy07", "name": "agy07", "meta": {"mode": "isolated"}},
+                ]
+            },
         }
         with patch("hub.egress.binding", side_effect=[
             ("uuid", "198.51.100.25", 18925), ValueError(), ("uuid2", "203.0.113.33", 18926)
@@ -79,6 +85,10 @@ class TestEgress(unittest.TestCase):
         g_acc = platforms["gpt"]["accounts"][0]
         self.assertEqual(g_acc["egress_ip"], "203.0.113.10")
         self.assertIn("IPv6", g_acc["egress_label"])
+
+        ag_acc = platforms["antigravity"]["accounts"][0]
+        self.assertEqual(ag_acc["egress_ip"], "203.0.113.10")
+        self.assertEqual(ag_acc["egress_label"], "独立隔离 CLI :17988")
 
     def test_merge_probe_prefers_live_antigravity_ip(self) -> None:
         network = {
