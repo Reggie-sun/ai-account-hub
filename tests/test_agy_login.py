@@ -54,6 +54,18 @@ class LoginProbeTest(unittest.TestCase):
             self.assertEqual(failed['accounts'][0]['status'], 'unknown')
             self.assertEqual(self.adapter.get_snapshot()['summary']['available'], 1)
 
+    def test_transient_network_blip_retries_once_before_failing(self):
+        blip = subprocess.CompletedProcess([], 1, '', 'context deadline exceeded')
+        ok = subprocess.CompletedProcess([], 0, 'Signed in as test@example.org', '')
+        usage = subprocess.CompletedProcess([], 0, '{}', '')
+        with (
+            patch('hub.adapters.antigravity.time.sleep'),
+            patch.object(self.adapter, '_run_isolated_cmd', side_effect=[blip, ok, usage]),
+        ):
+            snap = self.adapter.get_snapshot(force_refresh=True)
+        self.assertEqual(snap['accounts'][0]['status'], 'available')
+        self.assertEqual(snap['summary']['available'], 1)
+
 
 class DesktopProxyTest(unittest.TestCase):
     def test_profile_uses_desktop_proxy_before_home_isolation(self):

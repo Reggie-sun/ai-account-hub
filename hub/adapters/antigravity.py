@@ -406,25 +406,36 @@ class AntigravityAdapter(PlatformAdapter):
             return failed()
 
         env = enriched_env()
-        try:
-            st = self._run_isolated_cmd(self._runner_cmd(prof, "login", "--status"), timeout=18, env=env)
-        except subprocess.TimeoutExpired:
-            return failed("登录检查超时，稍后自动重试。", network=True)
-        except OSError:
-            return failed("无法运行 agy 登录检查，请检查 CLI 安装和权限。")
+        _transient_net_re = re.compile(
+            r"\b(?:EOF|DNS|timeout|dial tcp|no such host|timed out|deadline exceeded|"
+            r"connection (?:reset|refused)|network is unreachable|proxyconnect|TLS handshake)\b",
+            re.I,
+        )
+        st = None
+        combined = ""
+        m = None
+        for attempt in range(2):
+            try:
+                st = self._run_isolated_cmd(self._runner_cmd(prof, "login", "--status"), timeout=18, env=env)
+            except subprocess.TimeoutExpired:
+                return failed("登录检查超时，稍后自动重试。", network=True)
+            except OSError:
+                return failed("无法运行 agy 登录检查，请检查 CLI 安装和权限。")
 
-        combined = f"{st.stdout}\n{st.stderr}"
-        m = _SIGNED_IN_RE.search(combined)
-        if st.returncode != 0 or not m:
+            combined = f"{st.stdout}\n{st.stderr}"
+            m = _SIGNED_IN_RE.search(combined)
+            if st.returncode == 0 and m:
+                break
             if re.search(r"(?im)^(?:error: *)?(?:not signed in|not logged in|signed out)\b|\binvalid_grant\b", combined):
                 return failed()
-            if re.search(
-                r"\b(?:EOF|DNS|timeout|dial tcp|no such host|timed out|deadline exceeded|"
-                r"connection (?:reset|refused)|network is unreachable|proxyconnect|TLS handshake)\b",
-                combined, re.I,
-            ):
+            if _transient_net_re.search(combined):
+                if attempt == 0:
+                    time.sleep(0.6)
+                    continue
                 return failed("无法连接 Google 验证登录，请检查网络或代理。恢复后将自动重试。", network=True)
             return failed("无法确认登录状态，请检查 agy CLI 或稍后刷新。")
+
+        assert st is not None and m is not None
 
         signed_email = m.group(1).strip()
         five_hour = None
