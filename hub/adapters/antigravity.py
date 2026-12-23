@@ -24,6 +24,7 @@ import threading
 import time
 from typing import Any
 
+from ..agy_handoff import ensure_seat_hooks
 from ..agy_scheduler import (
     AGY_SCHED_HOST,
     AGY_SCHED_PORT,
@@ -794,7 +795,7 @@ class AntigravityAdapter(PlatformAdapter):
                 "branch_pins": list((sched_status or {}).get("leases") or [])[:24],
                 "notes": [
                     "已接入本机主账号与独立隔离多席位（可通过右上角「添加账号」继续登记任意多个隔离账号）。",
-                    "命令行支持 `agu`（按当前策略调度）和 `agud`（强制多席位并发负载均衡），完全独立于 Claude (CU) 与 GPT (GCAM)。",
+                    "命令行支持 `agu`（按当前策略调度，触顶自动生成零 Token 交接记忆并切换下一个健康席位）、`agu next`（手动带记忆换号）和 `agud`（并发负载均衡），完全独立于 Claude (CU) 与 GPT (GCAM)。",
                     "自动按模型权限过滤：请求 Neon / Carbon / Claude 时自动路由至支持该模型的席位；Hydrogen / 默认任务则在全部已登录席位间并发分摊。",
                 ],
             },
@@ -929,6 +930,10 @@ class AntigravityAdapter(PlatformAdapter):
             profiles.append(new_prof)
             reg["profiles"] = profiles
             self._save_registry(reg)
+            try:
+                ensure_seat_hooks(Path(home_dir))
+            except OSError:
+                pass
             launch_in_terminal(
                 self._login_cmd(new_prof),
                 title=f"Antigravity 登录 · {new_prof['name']}",

@@ -21,6 +21,7 @@ from collections import deque
 from datetime import datetime, timezone
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import io
 import json
 import os
 from pathlib import Path
@@ -32,6 +33,17 @@ import threading
 import time
 from typing import Any
 
+from .agy_handoff import (
+    DEFAULT_COOLDOWN_SECONDS,
+    build_continuation_prompt,
+    build_handoff_brief,
+    ensure_seat_hooks,
+    find_latest_workspace_conversation,
+    handoff_state_dir,
+    is_print_mode_args,
+    is_quota_limit_error,
+    rewrite_args_for_handoff,
+)
 from .models import sanitize_text
 from .store import HubStore
 
@@ -258,6 +270,7 @@ class AgySchedulerEngine:
         strategy: str | None = None,
         model: str | None = None,
         account_id: str | None = None,
+        exclude_ids: list[str] | None = None,
         advance_rr: bool = True,
     ) -> dict[str, Any]:
         reg, all_cands = self._build_candidates_locked()
@@ -266,6 +279,7 @@ class AgySchedulerEngine:
             eff_strategy = DEFAULT_STRATEGY
         now = time.time()
         counts = self._active_counts_locked()
+        excluded = {str(x) for x in (exclude_ids or []) if x}
         candidates: int | None = None
 
         if account_id:
@@ -278,6 +292,8 @@ class AgySchedulerEngine:
             picked = next((c for c in all_cands if c["id"] == cur_id), None)
             if not picked:
                 return {"ok": False, "error": "当前未设置可用的 Antigravity 账号"}
+            if picked["id"] in excluded:
+                return {"ok": False, "error": f"当前账号 {picked['name']} 已在本轮排除，且固定单号模式禁止自动换号"}
             if picked["status"] not in ("available", "warning"):
                 return {"ok": False, "error": f"当前账号 {picked['name']} 不可用（{picked['status']}），且固定单号模式禁止自动换号"}
             reason = "固定单号模式"
@@ -287,6 +303,7 @@ class AgySchedulerEngine:
                 for c in all_cands
                 if c["enabled"]
                 and c["in_scheduler"]
+                and c["id"] not in excluded
                 and c["status"] in ("available", "warning")
                 and self._cooldowns.get(c["id"], 0.0) <= now
                 and model_supported_by_account(model, c)
@@ -379,6 +396,7 @@ class AgySchedulerEngine:
         strategy: str | None = None,
         model: str | None = None,
         account_id: str | None = None,
+        exclude_ids: list[str] | None = None,
     ) -> dict[str, Any]:
         """Select the best Antigravity seat without holding a CLI lease (for Desktop APP launch / inspection)."""
         with self._lock:
@@ -387,6 +405,7 @@ class AgySchedulerEngine:
                 strategy=strategy,
                 model=model,
                 account_id=account_id,
+                exclude_ids=exclude_ids,
                 advance_rr=False,
             )
             if not sel.get("ok"):
@@ -417,6 +436,7 @@ class AgySchedulerEngine:
         cwd: str | None = None,
         branch: str | None = None,
         account_id: str | None = None,
+        exclude_ids: list[str] | None = None,
     ) -> dict[str, Any]:
         with self._lock:
             self._prune_leases_locked()
@@ -424,6 +444,7 @@ class AgySchedulerEngine:
                 strategy=strategy,
                 model=model,
                 account_id=account_id,
+                exclude_ids=exclude_ids,
                 advance_rr=True,
             )
             if not sel.get("ok"):
@@ -491,6 +512,33 @@ class AgySchedulerEngine:
             else:
                 self._record_event("info", f"会话结束并释放席位 {info['account_name']}", account=info["account_name"])
             return {"ok": True, "released": True}
+
+    def mark_limited(
+        self,
+        account_id: str,
+        *,
+        cooldown_sec: float = DEFAULT_COOLDOWN_SECONDS,
+        reason: str = "",
+    ) -> dict[str, Any]:
+        """Immediately put an exhausted/rate-limited seat into cooldown without waiting for cache TTL."""
+        aid = str(account_id or "").strip()
+        if not aid:
+            return {"ok": False, "error": "缺少 account_id"}
+        eff_cd = max(60.0, min(86400.0, float(cooldown_sec)))
+        with self._lock:
+            self._prune_leases_locked()
+            until = time.time() + eff_cd
+            self._cooldowns[aid] = max(self._cooldowns.get(aid, 0.0), until)
+            reg = self._load_registry()
+            prof = next((p for p in (reg.get("profiles") or []) if str(p.get("id")) == aid), None)
+            label = str((prof or {}).get("name") or aid)
+            self._record_event(
+                "warn",
+                f"{label} 达到额度上限，立即冷却 {int(eff_cd)}s 并触发自动换号",
+                detail=reason,
+                account=label,
+            )
+            return {"ok": True, "account_id": aid, "cooldown_sec": eff_cd}
 
     def set_strategy(self, strategy: str) -> dict[str, Any]:
         if strategy not in VALID_STRATEGIES:
@@ -607,6 +655,7 @@ class AgySchedulerHandler(BaseHTTPRequestHandler):
                 cwd=body.get("cwd"),
                 branch=body.get("branch"),
                 account_id=body.get("account_id"),
+                exclude_ids=body.get("exclude_ids") if isinstance(body.get("exclude_ids"), list) else None,
             )
             self._send_json(200 if res.get("ok") else 409, res)
             return
@@ -616,8 +665,22 @@ class AgySchedulerHandler(BaseHTTPRequestHandler):
                 strategy=body.get("strategy"),
                 model=body.get("model"),
                 account_id=body.get("account_id"),
+                exclude_ids=body.get("exclude_ids") if isinstance(body.get("exclude_ids"), list) else None,
             )
             self._send_json(200 if res.get("ok") else 409, res)
+            return
+
+        if path == "/api/mark-limited":
+            try:
+                cd_sec = float(body.get("cooldown_sec") or DEFAULT_COOLDOWN_SECONDS)
+            except (TypeError, ValueError):
+                cd_sec = DEFAULT_COOLDOWN_SECONDS
+            res = self.server.engine.mark_limited(
+                str(body.get("account_id") or ""),
+                cooldown_sec=cd_sec,
+                reason=str(body.get("reason") or ""),
+            )
+            self._send_json(200 if res.get("ok") else 400, res)
             return
 
         if path == "/api/release":
@@ -675,9 +738,20 @@ def _extract_model_arg(agy_args: list[str]) -> str | None:
     return None
 
 
-def _run_dispatched_cli(args: list[str]) -> int:
+def _read_handoff_payload(path: Path) -> dict[str, Any] | None:
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def _run_dispatched_cli(args: list[str], *, initial_exclude_ids: list[str] | None = None) -> int:
     strategy: str | None = None
     account_id: str | None = None
+    explicit_auto_switch: bool | None = None
     agy_args: list[str] = []
     i = 0
     while i < len(args):
@@ -685,6 +759,14 @@ def _run_dispatched_cli(args: list[str]) -> int:
         if a == "--":
             agy_args.extend(args[i + 1 :])
             break
+        if a == "--auto-switch":
+            explicit_auto_switch = True
+            i += 1
+            continue
+        if a == "--no-auto-switch":
+            explicit_auto_switch = False
+            i += 1
+            continue
         if a == "--strategy" and i + 1 < len(args):
             strategy = args[i + 1]
             i += 2
@@ -696,16 +778,13 @@ def _run_dispatched_cli(args: list[str]) -> int:
         agy_args.append(a)
         i += 1
 
-    model = _extract_model_arg(agy_args)
-    cwd = os.getcwd()
-    lease_payload = {
-        "strategy": strategy,
-        "model": model,
-        "pid": os.getpid(),
-        "cwd": cwd,
-        "branch": Path(cwd).name,
-        "account_id": account_id,
-    }
+    # Auto-switch is ON by default (CCAM parity), OFF only when user pins a single --account
+    # without --auto-switch or explicitly passes --no-auto-switch.
+    if explicit_auto_switch is not None:
+        auto_switch = explicit_auto_switch
+    else:
+        auto_switch = account_id is None
+
     if _http_json("GET", "/api/status") is None and not _start_daemon_once():
         print(
             "[AGU] Antigravity 调度服务（127.0.0.1:4319）不可用，拉起一次仍失败，已停止启动，不会改用默认账号。\n"
@@ -713,40 +792,223 @@ def _run_dispatched_cli(args: list[str]) -> int:
             file=sys.stderr,
         )
         return EX_UNAVAILABLE
-    res = _http_json("POST", "/api/lease", lease_payload)
-    if res is None:
-        print("[AGU] 调度服务无响应，已停止启动，不会改用默认账号。", file=sys.stderr)
-        return EX_UNAVAILABLE
-    code, data = res
-    if code != 200 or not data.get("ok"):
-        print(f"[AGU] 调度失败：{data.get('error', f'HTTP {code}')}", file=sys.stderr)
-        return EX_TEMPFAIL
-    acc = data["account"]
-    lease_id = data.get("lease_id")
-    reason = data.get("reason", "")
-    conc = data.get("concurrency", 1)
-    if data.get("candidates") == 1:
-        print(f"[AGU] 目前只有 1 个可用 Antigravity 席位（{acc['name']}），新会话都会分到它。", file=sys.stderr)
 
-    mode = "default" if acc.get("mode") == "default" else str(acc.get("home_dir") or "")
-    print(
-        f"[AGU 调度] 席位: {acc['name']} ({acc.get('email') or '默认'}) · {reason} · 席位并发: {conc}",
-        file=sys.stderr,
-    )
-    proc = subprocess.Popen([str(PROFILE_RUNNER), mode, *agy_args])
-    try:
-        rc = proc.wait()
-        return rc
-    except KeyboardInterrupt:
-        proc.terminate()
+    cwd = os.getcwd()
+    print_mode = is_print_mode_args(agy_args)
+    cur_args = list(agy_args)
+    cur_account_id = account_id
+    tried_seats: list[str] = list(initial_exclude_ids or [])
+    max_hops = 6
+
+    for hop in range(max_hops):
+        model = _extract_model_arg(cur_args)
+        lease_payload: dict[str, Any] = {
+            "strategy": strategy,
+            "model": model,
+            "pid": os.getpid(),
+            "cwd": cwd,
+            "branch": Path(cwd).name,
+            "account_id": cur_account_id,
+        }
+        if tried_seats:
+            lease_payload["exclude_ids"] = list(tried_seats)
+
+        res = _http_json("POST", "/api/lease", lease_payload)
+        if res is None:
+            print("[AGU] 调度服务无响应，已停止启动，不会改用默认账号。", file=sys.stderr)
+            return EX_UNAVAILABLE
+        code, data = res
+        if code != 200 or not data.get("ok"):
+            print(f"[AGU] 调度失败：{data.get('error', f'HTTP {code}')}", file=sys.stderr)
+            return EX_TEMPFAIL
+
+        acc = data["account"]
+        lease_id = data.get("lease_id")
+        reason = data.get("reason", "")
+        conc = data.get("concurrency", 1)
+        if hop == 0 and data.get("candidates") == 1:
+            print(f"[AGU] 目前只有 1 个可用 Antigravity 席位（{acc['name']}），新会话都会分到它。", file=sys.stderr)
+
+        mode = "default" if acc.get("mode") == "default" else str(acc.get("home_dir") or "")
+        seat_home = Path.home() if mode == "default" else Path(mode)
+        if auto_switch:
+            try:
+                ensure_seat_hooks(seat_home)
+            except OSError:
+                pass
+
+        hop_tag = f" · 接续第 {hop} 次" if hop > 0 else ""
+        print(
+            f"[AGU 调度] 席位: {acc['name']} ({acc.get('email') or '默认'}) · {reason} · 席位并发: {conc}{hop_tag}",
+            file=sys.stderr,
+        )
+
+        handoff_file = handoff_state_dir() / f"pending-{os.getpid()}-{hop}.json"
         try:
-            proc.wait(timeout=3)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-        return 130
-    finally:
+            handoff_file.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+        child_env = dict(os.environ)
+        if auto_switch:
+            child_env.update(
+                {
+                    "AI_HUB_AGY_RELAY": "1",
+                    "AI_HUB_AGY_SEAT_ID": str(acc["id"]),
+                    "AI_HUB_AGY_SEAT_NAME": str(acc.get("name") or acc["id"]),
+                    "AI_HUB_AGY_SEAT_HOME": str(seat_home),
+                    "AI_HUB_AGY_HANDOFF_FILE": str(handoff_file),
+                    "AI_HUB_AGY_TRIED_SEATS": ",".join(tried_seats),
+                    "AI_HUB_AGY_SCHED_PORT": str(AGY_SCHED_PORT),
+                    "AI_HUB_AGY_SUPERVISOR_PID": str(os.getpid()),
+                }
+            )
+            if strategy:
+                child_env["AI_HUB_AGY_STRATEGY"] = strategy
+        else:
+            child_env.pop("AI_HUB_AGY_RELAY", None)
+
+        popen_kwargs: dict[str, Any] = {"env": child_env}
+        if auto_switch and print_mode:
+            popen_kwargs["stderr"] = subprocess.PIPE
+
+        proc = subprocess.Popen([str(PROFILE_RUNNER), mode, *cur_args], **popen_kwargs)
+        stderr_chunks: list[bytes] = []
+        stderr_thread: threading.Thread | None = None
+        if auto_switch and print_mode and isinstance(getattr(proc, "stderr", None), io.IOBase):
+            err_pipe = proc.stderr
+
+            def _tee_stderr() -> None:
+                total = 0
+                try:
+                    while True:
+                        chunk = err_pipe.read(4096)
+                        if not chunk:
+                            break
+                        try:
+                            sys.stderr.buffer.write(chunk)
+                            sys.stderr.buffer.flush()
+                        except Exception:
+                            try:
+                                sys.stderr.write(chunk.decode("utf-8", errors="replace"))
+                                sys.stderr.flush()
+                            except Exception:
+                                pass
+                        if total < 16384:
+                            stderr_chunks.append(chunk)
+                            total += len(chunk)
+                        else:
+                            stderr_chunks.append(chunk)
+                            stderr_chunks[:] = [b"".join(stderr_chunks)[-16384:]]
+                finally:
+                    try:
+                        err_pipe.close()
+                    except OSError:
+                        pass
+
+            stderr_thread = threading.Thread(target=_tee_stderr, daemon=True)
+            stderr_thread.start()
+
+        interrupted = False
+        rc = 1
+        try:
+            rc = proc.wait()
+        except KeyboardInterrupt:
+            interrupted = True
+            proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+            rc = 130
+        finally:
+            if stderr_thread is not None:
+                stderr_thread.join(timeout=2.0)
+
+        handoff_payload = _read_handoff_payload(handoff_file) if (auto_switch and not interrupted) else None
+        try:
+            handoff_file.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+        stderr_tail = b"".join(stderr_chunks).decode("utf-8", errors="replace") if stderr_chunks else ""
+        stderr_quota_hit = (
+            auto_switch
+            and not interrupted
+            and print_mode
+            and rc != 0
+            and handoff_payload is None
+            and is_quota_limit_error(stderr_tail)
+        )
+        quota_hit = (handoff_payload is not None) or stderr_quota_hit
+
         if lease_id:
-            _http_json("POST", "/api/release", {"lease_id": lease_id, "rate_limited": False})
+            _http_json("POST", "/api/release", {"lease_id": lease_id, "rate_limited": quota_hit})
+
+        if interrupted or not quota_hit or hop + 1 >= max_hops:
+            return rc
+
+        if stderr_quota_hit:
+            _http_json(
+                "POST",
+                "/api/mark-limited",
+                {
+                    "account_id": acc["id"],
+                    "cooldown_sec": DEFAULT_COOLDOWN_SECONDS,
+                    "reason": sanitize_text(stderr_tail.splitlines()[-1] if stderr_tail.strip() else "quota_limit", 180),
+                },
+            )
+
+        if str(acc["id"]) not in tried_seats:
+            tried_seats.append(str(acc["id"]))
+        cur_account_id = None
+
+        next_model = str((handoff_payload or {}).get("model") or "").strip() or model
+        next_pick = _http_json(
+            "POST",
+            "/api/pick",
+            {"strategy": strategy, "model": next_model, "exclude_ids": list(tried_seats)},
+        )
+        if not next_pick or next_pick[0] != 200 or not next_pick[1].get("ok"):
+            print(
+                f"[AGU 自动接续] 席位 {acc['name']} 已达额度上限，且当前没有其他可用 Antigravity 席位，已停止切换。",
+                file=sys.stderr,
+            )
+            return rc if rc != 0 else EX_TEMPFAIL
+
+        target_name = str(((next_pick[1].get("account") or {}).get("name")) or "下一席位")
+        if handoff_payload is not None:
+            brief_path = build_handoff_brief(
+                cwd=str(handoff_payload.get("cwd") or cwd),
+                source_seat_id=str(handoff_payload.get("source_seat_id") or acc["id"]),
+                source_seat_name=str(handoff_payload.get("source_seat_name") or acc["name"]),
+                source_home=Path(str(handoff_payload.get("source_home") or seat_home)),
+                conversation_id=str(handoff_payload.get("conversation_id") or "") or None,
+                transcript_path=str(handoff_payload.get("transcript_path") or "") or None,
+                artifact_dir=str(handoff_payload.get("artifact_dir") or "") or None,
+                last_user_input=str(handoff_payload.get("last_user_input") or "") or None,
+                model=next_model,
+                error=str(handoff_payload.get("error") or "") or None,
+                reason="quota_limit",
+            )
+            cont_prompt = build_continuation_prompt(
+                brief_path,
+                str(handoff_payload.get("last_user_input") or ""),
+            )
+            cur_args = rewrite_args_for_handoff(cur_args, cont_prompt, is_print_mode=print_mode)
+            print(
+                f"[AGU 自动接续] 席位 {acc['name']} 达到额度上限 → 已生成交接记忆（{brief_path}），"
+                f"正在自动切换到 {target_name} 续接任务…",
+                file=sys.stderr,
+            )
+        else:
+            # Print-mode immediate quota rejection before any conversation progress: retry original prompt cleanly.
+            print(
+                f"[AGU 自动接续] 席位 {acc['name']} 达到额度上限 → 正在切换到 {target_name} 自动重试…",
+                file=sys.stderr,
+            )
+
+    return EX_TEMPFAIL
 
 
 def _start_daemon_once() -> bool:
@@ -777,10 +1039,121 @@ def run_daemon(port: int = AGY_SCHED_PORT) -> int:
     return 0
 
 
+def _registered_seats(store: HubStore | None = None) -> list[tuple[str, str, Path]]:
+    st = store or HubStore()
+    reg_path = st.data_dir / "antigravity_profiles.json"
+    seats: list[tuple[str, str, Path]] = []
+    if reg_path.is_file():
+        try:
+            data = json.loads(reg_path.read_text(encoding="utf-8"))
+            for p in (data.get("profiles") or []) if isinstance(data, dict) else []:
+                if not isinstance(p, dict) or not p.get("id"):
+                    continue
+                home = Path.home() if p.get("mode") == "default" else Path(str(p.get("home_dir") or ""))
+                if home:
+                    seats.append((str(p["id"]), str(p.get("name") or p["id"]), home))
+        except (OSError, json.JSONDecodeError):
+            pass
+    if not seats:
+        seats.append(("personal", "个人主账号", Path.home()))
+    return seats
+
+
+def _run_handoff_next_cli(args: list[str]) -> int:
+    """Manual CCAM-style handoff (`agu next` / `agu handoff`): build brief from latest cwd session & switch seat."""
+    strategy: str | None = None
+    account_id: str | None = None
+    dry_run = False
+    extra_args: list[str] = []
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--":
+            extra_args.extend(args[i + 1 :])
+            break
+        if a == "--dry-run":
+            dry_run = True
+            i += 1
+            continue
+        if a == "--strategy" and i + 1 < len(args):
+            strategy = args[i + 1]
+            i += 2
+            continue
+        if a == "--account" and i + 1 < len(args):
+            account_id = args[i + 1]
+            i += 2
+            continue
+        if not a.startswith("-") and account_id is None and not extra_args:
+            account_id = a
+            i += 1
+            continue
+        extra_args.append(a)
+        i += 1
+
+    cwd = os.getcwd()
+    latest = find_latest_workspace_conversation(cwd, _registered_seats())
+    if latest is None:
+        print(
+            f"[AGU 交接] 当前目录（{cwd}）在已登记的 Antigravity 席位中未找到可交接的历史会话。",
+            file=sys.stderr,
+        )
+        return EX_TEMPFAIL
+
+    brief_path = build_handoff_brief(
+        cwd=cwd,
+        source_seat_id=latest["seat_id"],
+        source_seat_name=latest["seat_name"],
+        source_home=latest["seat_home"],
+        conversation_id=latest["conversation_id"],
+        transcript_path=latest.get("transcript_path"),
+        artifact_dir=latest.get("artifact_dir"),
+        reason="manual_handoff",
+    )
+    exclude_ids = [] if account_id else [latest["seat_id"]]
+    eff_strategy = strategy or ("weekly_headroom" if not account_id else None)
+
+    if _http_json("GET", "/api/status") is None and not _start_daemon_once():
+        print("[AGU 交接] Antigravity 调度服务（127.0.0.1:4319）不可用。", file=sys.stderr)
+        return EX_UNAVAILABLE
+
+    pick_res = _http_json(
+        "POST",
+        "/api/pick",
+        {"strategy": eff_strategy, "account_id": account_id, "exclude_ids": exclude_ids},
+    )
+    if not pick_res or pick_res[0] != 200 or not pick_res[1].get("ok"):
+        err_msg = (pick_res[1].get("error") if pick_res else "调度服务无响应") or "无可用席位"
+        print(
+            f"[AGU 交接] 已生成交接记忆（{brief_path}），但未找到其他可用席位：{err_msg}",
+            file=sys.stderr,
+        )
+        return EX_TEMPFAIL
+
+    target_acc = pick_res[1]["account"]
+    print(
+        f"[AGU 交接] 来源席位: {latest['seat_name']} ({latest['conversation_id'][:8]}…) → "
+        f"目标席位: {target_acc['name']} · 交接记忆: {brief_path}",
+        file=sys.stderr,
+    )
+    if dry_run:
+        return 0
+
+    cont_prompt = build_continuation_prompt(brief_path)
+    dispatch_args: list[str] = ["--auto-switch"]
+    if eff_strategy:
+        dispatch_args.extend(["--strategy", eff_strategy])
+    if account_id:
+        dispatch_args.extend(["--account", account_id])
+    dispatch_args.append("--")
+    dispatch_args.extend(rewrite_args_for_handoff(extra_args, cont_prompt, is_print_mode=False))
+    return _run_dispatched_cli(dispatch_args, initial_exclude_ids=exclude_ids)
+
+
 def _run_desktop_app_cli(args: list[str]) -> int:
     strategy: str | None = None
     account_id: str | None = None
     dry_run = False
+    with_handoff = False
     app_args: list[str] = []
     i = 0
     while i < len(args):
@@ -790,6 +1163,10 @@ def _run_desktop_app_cli(args: list[str]) -> int:
             break
         if a == "--dry-run":
             dry_run = True
+            i += 1
+            continue
+        if a == "--handoff":
+            with_handoff = True
             i += 1
             continue
         if a == "--strategy" and i + 1 < len(args):
@@ -807,6 +1184,25 @@ def _run_desktop_app_cli(args: list[str]) -> int:
         app_args.append(a)
         i += 1
 
+    exclude_ids: list[str] = []
+    brief_path: Path | None = None
+    if with_handoff:
+        cwd = os.getcwd()
+        latest = find_latest_workspace_conversation(cwd, _registered_seats())
+        if latest is not None:
+            brief_path = build_handoff_brief(
+                cwd=cwd,
+                source_seat_id=latest["seat_id"],
+                source_seat_name=latest["seat_name"],
+                source_home=latest["seat_home"],
+                conversation_id=latest["conversation_id"],
+                transcript_path=latest.get("transcript_path"),
+                artifact_dir=latest.get("artifact_dir"),
+                reason="desktop_app_handoff",
+            )
+            if account_id is None:
+                exclude_ids.append(latest["seat_id"])
+
     if _http_json("GET", "/api/status") is None and not _start_daemon_once():
         print(
             "[AGU-APP] Antigravity 调度服务（127.0.0.1:4319）不可用，拉起一次仍失败，已停止启动。",
@@ -814,11 +1210,10 @@ def _run_desktop_app_cli(args: list[str]) -> int:
         )
         return EX_UNAVAILABLE
 
-    res = _http_json(
-        "POST",
-        "/api/pick",
-        {"strategy": strategy, "account_id": account_id},
-    )
+    pick_payload: dict[str, Any] = {"strategy": strategy, "account_id": account_id}
+    if exclude_ids:
+        pick_payload["exclude_ids"] = exclude_ids
+    res = _http_json("POST", "/api/pick", pick_payload)
     if res is None:
         print("[AGU-APP] 调度服务无响应，已停止启动。", file=sys.stderr)
         return EX_UNAVAILABLE
@@ -834,6 +1229,12 @@ def _run_desktop_app_cli(args: list[str]) -> int:
         f"[AGU-APP] 桌面端席位: {acc['name']} ({acc['id']}) · {reason} · 目录: {mode}",
         file=sys.stderr,
     )
+    if brief_path is not None:
+        print(
+            f"[AGU-APP] 已生成交接记忆文件：{brief_path}\n"
+            f"[AGU-APP] 可在桌面端首条消息中直接输入：请先阅读 {brief_path} 恢复上下文并继续未完成的任务。",
+            file=sys.stderr,
+        )
     if dry_run:
         return 0
     return subprocess.call([str(DESKTOP_APP_RUNNER), mode, *app_args])
@@ -848,6 +1249,8 @@ def main(argv: list[str] | None = None) -> int:
         return run_daemon(port=port)
     if args and args[0] == "run":
         return _run_dispatched_cli(args[1:])
+    if args and args[0] in ("next", "handoff"):
+        return _run_handoff_next_cli(args[1:])
     if args and args[0] == "app":
         return _run_desktop_app_cli(args[1:])
     if args and args[0] == "status":

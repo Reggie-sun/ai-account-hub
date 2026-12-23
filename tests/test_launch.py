@@ -625,7 +625,7 @@ class AntigravityPlanTests(unittest.TestCase):
                 patch.object(launch, "probe_tcp", return_value=True),
             ):
                 plan = plan_antigravity(["--conversation", "c-team", "-p", "go on"], {}, dry_run=False)
-            self.assertEqual(plan["scheduler_args"], ["run", "--account", "agy01", "--", "--conversation", "c-team", "-p", "go on"])
+            self.assertEqual(plan["scheduler_args"], ["run", "--auto-switch", "--account", "agy01", "--", "--conversation", "c-team", "-p", "go on"])
 
     def test_seat_homes_from_registry(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

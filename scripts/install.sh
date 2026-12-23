@@ -38,9 +38,17 @@ cat > "$BIN_DIR/agu" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
 export PYTHONPATH="$PROJECT_DIR\${PYTHONPATH:+:\$PYTHONPATH}"
-exec /usr/bin/python3 -m hub.agy_scheduler run "\$@"
+exec /usr/bin/python3 -m hub.agy_scheduler "\$@"
 EOF
 chmod 0755 "$BIN_DIR/agu"
+
+cat > "$BIN_DIR/agu-hook" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+export PYTHONPATH="$PROJECT_DIR\${PYTHONPATH:+:\$PYTHONPATH}"
+exec /usr/bin/python3 -m hub.agy_handoff hook "\$@"
+EOF
+chmod 0755 "$BIN_DIR/agu-hook"
 
 cat > "$BIN_DIR/agud" <<EOF
 #!/usr/bin/env bash
@@ -108,6 +116,9 @@ fi
 if command -v update-desktop-database >/dev/null 2>&1; then
   update-desktop-database "$APP_DIR" >/dev/null 2>&1 || true
 fi
+
+# Non-destructively register the Antigravity auto-switch Stop hook for all existing seats
+PYTHONPATH="$PROJECT_DIR${PYTHONPATH:+:$PYTHONPATH}" /usr/bin/python3 -m hub.agy_handoff sync-hooks || true
 
 echo "已安装 AI 账号中枢："
 echo "  启动命令: $BIN_DIR/ai-account-hub"

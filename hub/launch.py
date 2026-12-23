@@ -763,7 +763,7 @@ def plan_antigravity(args: list[str], env: dict[str, str], *, dry_run: bool) -> 
             "config_dir": f"席位 {seat} 的目录",
             "reason": pin_reason,
             "notice": notice,
-            "scheduler_args": ["run", "--account", seat, "--", *args],
+            "scheduler_args": ["run", "--auto-switch", "--account", seat, "--", *args],
         }
     strategy = agy_configured_strategy()
     return {
